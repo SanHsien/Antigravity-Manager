@@ -42,21 +42,41 @@ def completed(stdout: str = "", returncode: int = 0, stderr: str = ""):
 
 
 def fake_gh(prs=(), issues=(), titles=None, created=None):
-    """A ``run_gh`` replacement serving numbered corpora, newest first, honouring ``--limit``."""
+    """Serve numbered corpora newest first, honouring the listing limit or PR cursor."""
     corpora = {"pr": sorted(prs, reverse=True), "issue": sorted(issues, reverse=True)}
     calls: list[list[str]] = []
 
     def run(args: list[str]):
         calls.append(args)
-        limit = int(args[args.index("--limit") + 1])
+        is_pr_page = args[:2] == ["api", "graphql"]
+        if is_pr_page:
+            limit = int(next(arg.split("=", 1)[1] for arg in args if arg.startswith("count=")))
+            offset = int(
+                next((arg.split("=", 1)[1] for arg in args if arg.startswith("cursor=")), "0")
+            )
+            corpus = corpora["pr"]
+        else:
+            limit = int(args[args.index("--limit") + 1])
+            offset = 0
+            corpus = corpora[args[0]]
         rows = [
             {
                 "number": n,
                 "title": (titles or {}).get(n, f"item {n}"),
                 **({"createdAt": created[n]} if created and n in created else {}),
             }
-            for n in corpora[args[0]][:limit]
+            for n in corpus[offset : offset + limit]
         ]
+        if is_pr_page:
+            more = offset + limit < len(corpus)
+            connection = {
+                "nodes": rows,
+                "pageInfo": {
+                    "hasNextPage": more,
+                    "endCursor": str(offset + limit) if more else None,
+                },
+            }
+            return completed(json.dumps({"data": {"repository": {"pullRequests": connection}}}))
         return completed(json.dumps(rows))
 
     run.calls = calls
@@ -115,15 +135,20 @@ class TicketTruncation(PatchedCase):
         """Upstream moved 2300 numbers past a watermark a 100-item listing cannot see."""
         gh = fake_gh(prs=range(1, 2301))
         self.set_gh(gh)
-        scan = check.collect_new_tickets({"repo": "r", "reviewed_pr_through": 1500}, "pr", cap=5000)
+        scan = check.collect_new_tickets({"repo": "r", "reviewed_pr_through": 1100}, "pr")
         self.assertTrue(scan.complete)
-        self.assertEqual([i["number"] for i in scan.items], list(range(1501, 2301)))
-        self.assertGreater(len(gh.calls), 1)
+        self.assertEqual([i["number"] for i in scan.items], list(range(1101, 2301)))
+        self.assertEqual(len(gh.calls), 12)
+
+    def test_later_page_failure_does_not_pass_the_partial_listing(self):
+        gh = fake_gh(prs=range(1, 201))
+        self.set_gh(lambda args: completed("", 1, "HTTP 502") if "cursor=100" in args else gh(args))
+        self.assertIsNone(check.collect_new_tickets({"repo": "r"}, "pr"))
 
     def test_listing_that_hits_the_cap_is_reported_incomplete_never_clean(self):
         """The rea reproduction: ~2300 unreviewed numbers behind a 1000-item gh cap."""
         self.set_gh(fake_gh(prs=range(1, 2301)))
-        scan = check.collect_new_tickets({"repo": "r", "reviewed_pr_through": 0}, "pr")
+        scan = check.collect_new_tickets({"repo": "r", "reviewed_pr_through": 0}, "pr", cap=1000)
         self.assertFalse(scan.complete)
         self.assertEqual(len(scan.items), check.TICKET_LIMIT_CAP)
         text = "\n".join(check.render_ticket_section("PRs", 0, scan, "pr", "docs/DECISIONS.md"))
@@ -133,7 +158,7 @@ class TicketTruncation(PatchedCase):
     def test_incomplete_scan_exits_2_even_under_strict(self):
         """An unfinished scan must not collapse into the 'review needed' exit code."""
         self.set_gh(fake_gh(prs=range(1, 2301)))
-        scan = check.collect_new_tickets({"repo": "r", "reviewed_pr_through": 0}, "pr")
+        scan = check.collect_new_tickets({"repo": "r", "reviewed_pr_through": 0}, "pr", cap=1000)
         findings = check.Findings(
             {"repo": "r"}, [], prs=scan, issues=check.TicketScan([], True, 100)
         )
@@ -154,9 +179,10 @@ class TicketTruncation(PatchedCase):
         self.set_gh(gh)
         for kind in ("pr", "issue"):
             check.collect_new_tickets({"repo": "r"}, kind)
-        self.assertEqual({call[0] for call in gh.calls}, {"pr", "issue"})
-        for call in gh.calls:
-            self.assertEqual(call[call.index("--state") + 1], "all")
+        pr, issue = gh.calls
+        self.assertEqual(pr[:2], ["api", "graphql"])
+        self.assertNotIn("states:", next(arg for arg in pr if arg.startswith("query=")))
+        self.assertEqual(issue[issue.index("--state") + 1], "all")
 
     def test_exhausted_listing_with_nothing_new_is_complete_and_empty(self):
         self.set_gh(fake_gh(prs=range(1, 30)))
