@@ -4,17 +4,20 @@ use rquest;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-// Quota API endpoints (fallback order: Sandbox → Daily → Prod)
+// Quota API endpoints (fallback order: Daily → Sandbox → Prod).
+// 2026-12-19: the Sandbox host began answering 403 for normal accounts while Daily and Prod
+// answered 200, so Daily goes first (upstream v5.0.7 order) and a 403 only counts once every
+// endpoint has refused.
 const QUOTA_API_ENDPOINTS: [&str; 3] = [
-    "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:fetchAvailableModels",
     "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+    "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:fetchAvailableModels",
     "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
 ];
 
 // Quota Summary API endpoints (weekly + 5h grouped quota, fallback order 同上)
 const QUOTA_SUMMARY_ENDPOINTS: [&str; 3] = [
-    "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary",
     "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+    "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary",
     "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
 ];
 
@@ -148,8 +151,8 @@ async fn create_long_standard_client(account_id: Option<&str>) -> rquest::Client
 }
 
 const CLOUD_CODE_LOAD_PROJECT_ENDPOINTS: [&str; 3] = [
-    "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:loadCodeAssist",
     "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+    "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:loadCodeAssist",
     "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
 ];
 
@@ -310,7 +313,7 @@ pub async fn fetch_quota_with_cache(
         json!({}) // Empty payload fallback
     };
 
-    let mut last_error: Option<AppError> = None;
+    let mut last_non_403_error: Option<AppError> = None;
 
     for (ep_idx, ep_url) in QUOTA_API_ENDPOINTS.iter().enumerate() {
         let has_next = ep_idx + 1 < QUOTA_API_ENDPOINTS.len();
@@ -331,20 +334,23 @@ pub async fn fetch_quota_with_cache(
                 if let Err(_) = response.error_for_status_ref() {
                     let status = response.status();
 
-                    // 403 说明该账号本身不可用（未验证 / 被限制）。
+                    // 只有所有端点都返回 403 才能判定账号不可用。
                     //
                     // 这里曾经有一段「剥离 project 后重试」的逻辑，现已删除：
                     // 实测上游完全忽略 project 字段，剥离后仍是同一个 403，
                     // 只会白白多打一次请求、拖慢判定。
-                    if status == rquest::StatusCode::FORBIDDEN {
+                    if status == rquest::StatusCode::FORBIDDEN && has_next {
+                        // One host refusing is not proof the account is unusable: the Sandbox host
+                        // alone returned 403 on 2026-12-19. Try the next endpoint first.
                         crate::modules::logger::log_warn(&format!(
-                            "Account unauthorized (403 Forbidden), marking as forbidden"
+                            "Quota API returned 403 at {}, trying next endpoint",
+                            ep_url
                         ));
-                        let mut q = QuotaData::new();
-                        q.is_forbidden = true;
-                        // 保留本次 loadCodeAssist 拿到的等级；拿不到才回退到已存值
-                        q.subscription_tier = subscription_tier.clone();
-                        return Ok((q, project_id.clone()));
+                        continue;
+                    }
+                    if status == rquest::StatusCode::FORBIDDEN {
+                        return quota_after_final_403(last_non_403_error, subscription_tier)
+                            .map(|q| (q, project_id));
                     }
 
                     let text = response.text().await.unwrap_or_default();
@@ -358,7 +364,8 @@ pub async fn fetch_quota_with_cache(
                             "Quota API {} returned {}, falling back to next endpoint",
                             ep_url, status
                         ));
-                        last_error = Some(AppError::Unknown(format!("HTTP {} - {}", status, text)));
+                        last_non_403_error =
+                            Some(AppError::Unknown(format!("HTTP {} - {}", status, text)));
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                         continue; // 换下一个 endpoint
                     }
@@ -520,7 +527,7 @@ pub async fn fetch_quota_with_cache(
                     "Quota API request failed at {}: {}",
                     ep_url, e
                 ));
-                last_error = Some(AppError::from(e));
+                last_non_403_error = Some(AppError::from(e));
                 if has_next {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
@@ -529,7 +536,7 @@ pub async fn fetch_quota_with_cache(
         }
     }
 
-    Err(last_error.unwrap_or_else(|| {
+    Err(last_non_403_error.unwrap_or_else(|| {
         AppError::Unknown("Quota fetch failed: all endpoints exhausted".to_string())
     }))
 }
@@ -1029,4 +1036,56 @@ pub async fn warm_up_account(account_id: &str) -> Result<String, String> {
         "Successfully triggered warmup for {} model series",
         warmed_count
     ))
+}
+
+fn quota_after_final_403(
+    last_non_403_error: Option<crate::error::AppError>,
+    subscription_tier: Option<String>,
+) -> Result<QuotaData, crate::error::AppError> {
+    if let Some(error) = last_non_403_error {
+        return Err(error);
+    }
+    crate::modules::logger::log_warn(
+        "Account unauthorized (403 Forbidden on every quota endpoint), marking as forbidden",
+    );
+    let mut quota = QuotaData::new();
+    quota.is_forbidden = true;
+    quota.subscription_tier = subscription_tier;
+    Ok(quota)
+}
+
+#[cfg(test)]
+mod endpoint_order_tests {
+    use super::*;
+
+    #[test]
+    fn final_403_only_marks_forbidden_without_other_errors() {
+        use crate::error::AppError;
+        let previous = AppError::Unknown("HTTP 429".into());
+        assert!(matches!(
+            quota_after_final_403(Some(previous), None),
+            Err(AppError::Unknown(message)) if message == "HTTP 429"
+        ));
+        let quota = quota_after_final_403(None, Some("PRO".into())).unwrap();
+        assert!(quota.is_forbidden);
+        assert_eq!(quota.subscription_tier.as_deref(), Some("PRO"));
+    }
+
+    // 2026-12-19: Sandbox alone answered 403 for normal accounts; with Sandbox first, every
+    // account was marked forbidden. Daily must be tried first, and Sandbox never be the only host.
+    #[test]
+    fn quota_and_project_lookups_try_daily_before_sandbox() {
+        for list in [
+            &QUOTA_API_ENDPOINTS[..],
+            &QUOTA_SUMMARY_ENDPOINTS[..],
+            &CLOUD_CODE_LOAD_PROJECT_ENDPOINTS[..],
+        ] {
+            assert!(
+                list[0].starts_with("https://daily-cloudcode-pa.googleapis.com/"),
+                "{}",
+                list[0]
+            );
+            assert!(list.len() > 1 && list.iter().skip(1).any(|u| u.contains("sandbox")));
+        }
+    }
 }
