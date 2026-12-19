@@ -10,6 +10,10 @@
 > 完整版本历史记录。返回项目主页请查看 [README.md](README.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.1-rc.2 (2026-12-19，測試版)**:
+        -   **[額度 403 修正]** Google 的 Sandbox 伺服器單獨回 403 時，不再把帳號標成「無權限」：查額度改為 Daily 伺服器優先，所有伺服器都拒絕才標記（rc.1 的問題）。
+        -   其餘內容同 v5.0.1-rc.1。
+
     *   **v5.0.1-rc.1 (2026-12-19，測試版)**:
         -   **[Windows 切號修正]** Antigravity 2.40 以後登入憑證改存在 `gemini:antigravity-unified`，切號會同步寫入並回讀這個憑證；舊版 Antigravity 不受影響（移植上游 #4315、#4285）。
         -   **[agy 專屬憑證檔]** Windows agy 改用專屬憑證檔，不再改寫共用登入檔（#4251）。

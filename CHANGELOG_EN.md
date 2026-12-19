@@ -3,6 +3,10 @@
 > Complete version history for Antigravity Tools. Return to project home at [README_EN.md](README_EN.md).
 
 *   **Version History**:
+    *   **v5.0.1-rc.2 (2026-12-19, test build)**:
+        -   **[Quota 403 fix]** A 403 from Google's Sandbox host alone no longer marks an account as forbidden: quota lookups ask the Daily host first and mark an account only when every host refuses (the rc.1 problem).
+        -   Otherwise the same as v5.0.1-rc.1.
+
     *   **v5.0.1-rc.1 (2026-12-19, test build)**:
         -   **[Windows account switch]** Antigravity 2.40+ keeps its login in `gemini:antigravity-unified`; switching now writes and reads back that credential, older Antigravity unaffected (ports upstream #4315, #4285).
         -   **[agy credentials]** Windows agy uses its own credential file instead of rewriting the shared login files (#4251).
