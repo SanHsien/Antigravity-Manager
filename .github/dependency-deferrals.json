@@ -57,10 +57,6 @@
       "deferredLatest": "0.6.5",
       "reason": "major-series (0.x minor or 1.x) upgrade of a runtime crate needing API migration and a full Tauri build; not now"
     },
-    "sysinfo": {
-      "deferredLatest": "0.40.1",
-      "reason": "reviewed 2026-11-05, revisit by 2026-12-05 (or when the registry passes 0.40.1): a type-check of src-tauri against 0.40.1 fails because System::new() and new_all() now return Result<System, Error>, which breaks every call in src/modules/process.rs (about 20 sites, including the process-termination paths); migrate those sites together with a Windows process list/kill acceptance run rather than adapting them blind"
-    },
     "tower": {
       "deferredLatest": "0.5.3",
       "reason": "major-series (0.x minor or 1.x) upgrade of a runtime crate needing API migration and a full Tauri build; not now"

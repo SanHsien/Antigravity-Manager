@@ -6,6 +6,14 @@ use sysinfo::System;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
+/// Build a process snapshot; initialization failure must not look like an empty list.
+fn process_snapshot() -> Result<System, String> {
+    let mut system = System::new()
+        .map_err(|error| format!("Unable to initialize process enumeration: {error}"))?;
+    system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    Ok(system)
+}
+
 /// Get normalized path of the current running executable
 fn get_current_exe_path() -> Option<std::path::PathBuf> {
     std::env::current_exe()
@@ -49,8 +57,13 @@ fn get_ide_exe_paths(system: &System) -> std::collections::HashSet<String> {
 
 /// Check if a process with the given name is running (case-insensitive, strips .exe on Windows).
 pub fn is_process_running_by_name(target_name: &str) -> bool {
-    let mut system = System::new();
-    system.refresh_processes(sysinfo::ProcessesToUpdate::All);
+    let system = match process_snapshot() {
+        Ok(system) => system,
+        Err(error) => {
+            crate::modules::logger::log_error(&error);
+            return false;
+        }
+    };
     let target_lower = target_name.to_lowercase();
     for (_pid, process) in system.processes() {
         let mut name = process.name().to_string_lossy().to_lowercase();
@@ -111,8 +124,17 @@ pub(crate) fn sanitize_restart_args(args: &[String]) -> Vec<String> {
 
 /// Check if Antigravity is running
 pub fn is_antigravity_running(target_ide: Option<&str>) -> bool {
-    let mut system = System::new();
-    system.refresh_processes(sysinfo::ProcessesToUpdate::All);
+    match try_is_antigravity_running(target_ide) {
+        Ok(running) => running,
+        Err(error) => {
+            crate::modules::logger::log_error(&error);
+            false
+        }
+    }
+}
+
+fn try_is_antigravity_running(target_ide: Option<&str>) -> Result<bool, String> {
+    let system = process_snapshot()?;
     let ide_exe_paths = get_ide_exe_paths(&system);
 
     let current_exe = get_current_exe_path();
@@ -175,13 +197,13 @@ pub fn is_antigravity_running(target_ide: Option<&str>) -> bool {
                         let p = p_path.to_string_lossy();
                         if let (Some(mi), Some(pi)) = (m.find(".app"), p.find(".app")) {
                             if m[..mi + 4] == p[..pi + 4] {
-                                return true;
+                                return Ok(true);
                             }
                         }
                     }
                     #[cfg(not(target_os = "macos"))]
                     if ide_m_path == &p_path {
-                        return true;
+                        return Ok(true);
                     }
                 }
             }
@@ -200,14 +222,14 @@ pub fn is_antigravity_running(target_ide: Option<&str>) -> bool {
                             (m_path_str.find(".app"), p_path_str.find(".app"))
                         {
                             if m_path_str[..m_idx + 4] == p_path_str[..p_idx + 4] {
-                                return true;
+                                return Ok(true);
                             }
                         }
                     }
 
                     #[cfg(not(target_os = "macos"))]
                     if m_path == &p_path {
-                        return true;
+                        return Ok(true);
                     }
                 }
             }
@@ -242,11 +264,11 @@ pub fn is_antigravity_running(target_ide: Option<&str>) -> bool {
         };
 
         if is_ide_match {
-            return true;
+            return Ok(true);
         }
     }
 
-    false
+    Ok(false)
 }
 
 #[cfg(target_os = "linux")]
@@ -285,14 +307,17 @@ fn get_self_family_pids(system: &sysinfo::System) -> std::collections::HashSet<u
 }
 
 /// Get PIDs of all Antigravity processes (including main and helper processes)
-fn get_antigravity_pids(target_ide: Option<&str>) -> Vec<u32> {
-    let mut system = System::new();
-    system.refresh_processes(sysinfo::ProcessesToUpdate::All);
-    let ide_exe_paths = get_ide_exe_paths(&system);
+fn get_antigravity_pids(target_ide: Option<&str>) -> Result<Vec<u32>, String> {
+    let system = process_snapshot()?;
+    Ok(antigravity_pids_from_snapshot(&system, target_ide))
+}
+
+fn antigravity_pids_from_snapshot(system: &System, target_ide: Option<&str>) -> Vec<u32> {
+    let ide_exe_paths = get_ide_exe_paths(system);
 
     // Linux: Enable family process tree exclusion
     #[cfg(target_os = "linux")]
-    let family_pids = get_self_family_pids(&system);
+    let family_pids = get_self_family_pids(system);
 
     let mut pids = Vec::new();
     let current_pid = std::process::id();
@@ -483,8 +508,13 @@ fn get_antigravity_pids(target_ide: Option<&str>) -> Vec<u32> {
 
 /// Extra cleanup: Kill orphan language_server processes located inside the Antigravity installation
 pub fn sweep_orphan_language_servers() {
-    let mut system = System::new();
-    system.refresh_processes(sysinfo::ProcessesToUpdate::All);
+    let system = match process_snapshot() {
+        Ok(system) => system,
+        Err(error) => {
+            crate::modules::logger::log_error(&error);
+            return;
+        }
+    };
 
     for (pid, process) in system.processes() {
         let name = process.name().to_string_lossy().to_lowercase();
@@ -551,6 +581,22 @@ fn force_kill_pid(pid: u32) {
     }
 }
 
+/// Return descendants only, excluding roots, unrelated processes and cycles.
+fn descendant_pids(roots: &[u32], parents: &[(u32, Option<u32>)]) -> Vec<u32> {
+    let mut descendants = Vec::new();
+    let mut frontier = roots.to_vec();
+    let mut visited: std::collections::HashSet<u32> = roots.iter().copied().collect();
+    while let Some(parent) = frontier.pop() {
+        for &(pid, process_parent) in parents {
+            if process_parent == Some(parent) && visited.insert(pid) {
+                descendants.push(pid);
+                frontier.push(pid);
+            }
+        }
+    }
+    descendants
+}
+
 /// 收集 `target_ide` 对应 Antigravity 的 `language_server` 子进程 PID（issue #3503 方案 A 的定位器）。
 ///
 /// 定位策略 = 「主进程 → 后代 → 名字/路径命中 language_server」，而**不是** issue 建议的
@@ -564,7 +610,7 @@ fn force_kill_pid(pid: u32) {
 /// **非 helper 的主进程**作为根：若把 helper 也当根，`language_server` 自身会变成"根"而不是
 /// "后代"，就永远定位不到了。
 fn language_server_subprocess_pids(system: &System, target_ide: Option<&str>) -> Vec<u32> {
-    let roots: Vec<u32> = get_antigravity_pids(target_ide)
+    let roots: Vec<u32> = antigravity_pids_from_snapshot(system, target_ide)
         .into_iter()
         .filter(|pid| {
             system
@@ -591,23 +637,12 @@ fn language_server_subprocess_pids(system: &System, target_ide: Option<&str>) ->
         return Vec::new();
     }
 
-    // 广度优先展开全部后代（Antigravity.exe → … → language_server.exe，可能多层嵌套）
-    let mut descendants: Vec<u32> = Vec::new();
-    let mut frontier: Vec<u32> = roots.clone();
-    let mut visited: std::collections::HashSet<u32> = roots.into_iter().collect();
-
-    while let Some(parent) = frontier.pop() {
-        for (pid, process) in system.processes() {
-            if process.parent().map(|p| p.as_u32()) != Some(parent) {
-                continue;
-            }
-            let pid_u32 = pid.as_u32();
-            if visited.insert(pid_u32) {
-                descendants.push(pid_u32);
-                frontier.push(pid_u32);
-            }
-        }
-    }
+    let parents: Vec<_> = system
+        .processes()
+        .iter()
+        .map(|(pid, process)| (pid.as_u32(), process.parent().map(|p| p.as_u32())))
+        .collect();
+    let descendants = descendant_pids(&roots, &parents);
 
     descendants
         .into_iter()
@@ -638,8 +673,7 @@ fn language_server_subprocess_pids(system: &System, target_ide: Option<&str>) ->
 /// （`close_antigravity`），否则会出现"凭据已写入、IDE 仍在使用旧账号"的不一致状态 ——
 /// 那比强制重启严重得多。
 pub fn kill_language_server_subprocesses(target_ide: Option<&str>) -> Result<usize, String> {
-    let mut system = System::new();
-    system.refresh_processes(sysinfo::ProcessesToUpdate::All);
+    let system = process_snapshot()?;
 
     let pids = language_server_subprocess_pids(&system, target_ide);
     for pid_u32 in &pids {
@@ -663,9 +697,16 @@ pub fn wait_for_language_server_respawn(target_ide: Option<&str>, timeout_secs: 
     while std::time::Instant::now() < deadline {
         thread::sleep(Duration::from_millis(500));
 
-        let mut system = System::new();
-        system.refresh_processes(sysinfo::ProcessesToUpdate::All);
-        if !language_server_subprocess_pids(&system, target_ide).is_empty() {
+        let pids =
+            process_snapshot().map(|system| language_server_subprocess_pids(&system, target_ide));
+        let pids = match pids {
+            Ok(pids) => pids,
+            Err(error) => {
+                crate::modules::logger::log_error(&error);
+                return false;
+            }
+        };
+        if !pids.is_empty() {
             return true;
         }
     }
@@ -680,7 +721,7 @@ pub fn close_antigravity(timeout_secs: u64, target_ide: Option<&str>) -> Result<
     #[cfg(target_os = "windows")]
     {
         // Windows: Precise kill by PID to support multiple versions or custom filenames
-        let pids = get_antigravity_pids(target_ide);
+        let pids = get_antigravity_pids(target_ide)?;
         if !pids.is_empty() {
             crate::modules::logger::log_info(&format!(
                 "Precisely closing {} identified processes on Windows (taskkill /F /T)...",
@@ -707,11 +748,10 @@ pub fn close_antigravity(timeout_secs: u64, target_ide: Option<&str>) -> Result<
         // macOS: Optimize closing strategy to avoid "Window terminated unexpectedly" popups
         // Strategy: SEND SIGTERM to main process only, let it coordinate closing children
 
-        let pids = get_antigravity_pids(target_ide);
+        let pids = get_antigravity_pids(target_ide)?;
         if !pids.is_empty() {
             // 1. Identify main process (PID)
-            let mut system = System::new();
-            system.refresh_processes(sysinfo::ProcessesToUpdate::All);
+            let system = process_snapshot()?;
 
             let mut main_pid = None;
 
@@ -822,7 +862,7 @@ pub fn close_antigravity(timeout_secs: u64, target_ide: Option<&str>) -> Result<
             let graceful_timeout = (timeout_secs * 7) / 10;
             let start = std::time::Instant::now();
             while start.elapsed() < Duration::from_secs(graceful_timeout) {
-                if !is_antigravity_running(target_ide) {
+                if !try_is_antigravity_running(target_ide)? {
                     crate::modules::logger::log_info("All Antigravity processes gracefully closed");
                     return Ok(());
                 }
@@ -830,8 +870,8 @@ pub fn close_antigravity(timeout_secs: u64, target_ide: Option<&str>) -> Result<
             }
 
             // Phase 2: Force kill (SIGKILL) - targeting all remaining processes (Helpers)
-            if is_antigravity_running(target_ide) {
-                let remaining_pids = get_antigravity_pids(target_ide);
+            if try_is_antigravity_running(target_ide)? {
+                let remaining_pids = get_antigravity_pids(target_ide)?;
                 if !remaining_pids.is_empty() {
                     crate::modules::logger::log_warn(&format!(
                         "Graceful exit timeout, force killing {} remaining processes (SIGKILL)",
@@ -857,7 +897,7 @@ pub fn close_antigravity(timeout_secs: u64, target_ide: Option<&str>) -> Result<
                 }
 
                 // Final check
-                if !is_antigravity_running(target_ide) {
+                if !try_is_antigravity_running(target_ide)? {
                     crate::modules::logger::log_info("All processes exited after forced cleanup");
                     return Ok(());
                 }
@@ -875,10 +915,9 @@ pub fn close_antigravity(timeout_secs: u64, target_ide: Option<&str>) -> Result<
     #[cfg(target_os = "linux")]
     {
         // Linux: precise closing
-        let pids = get_antigravity_pids(target_ide);
+        let pids = get_antigravity_pids(target_ide)?;
         if !pids.is_empty() {
-            let mut system = System::new();
-            system.refresh_processes(sysinfo::ProcessesToUpdate::All);
+            let system = process_snapshot()?;
 
             let mut main_pid = None;
 
@@ -930,7 +969,7 @@ pub fn close_antigravity(timeout_secs: u64, target_ide: Option<&str>) -> Result<
             let graceful_timeout = (timeout_secs * 7) / 10;
             let start = std::time::Instant::now();
             while start.elapsed() < Duration::from_secs(graceful_timeout) {
-                if !is_antigravity_running(target_ide) {
+                if !try_is_antigravity_running(target_ide)? {
                     crate::modules::logger::log_info("Antigravity gracefully closed");
                     return Ok(());
                 }
@@ -938,8 +977,8 @@ pub fn close_antigravity(timeout_secs: u64, target_ide: Option<&str>) -> Result<
             }
 
             // Phase 2: SIGKILL
-            if is_antigravity_running(target_ide) {
-                let remaining_pids = get_antigravity_pids(target_ide);
+            if try_is_antigravity_running(target_ide)? {
+                let remaining_pids = get_antigravity_pids(target_ide)?;
                 if !remaining_pids.is_empty() {
                     crate::modules::logger::log_warn(&format!(
                         "Graceful exit timeout, force killing {} remaining processes (SIGKILL)",
@@ -963,7 +1002,7 @@ pub fn close_antigravity(timeout_secs: u64, target_ide: Option<&str>) -> Result<
     let final_check_timeout = Duration::from_secs(3);
 
     while final_check_start.elapsed() < final_check_timeout {
-        if !is_antigravity_running(target_ide) {
+        if !try_is_antigravity_running(target_ide)? {
             crate::modules::logger::log_info("Antigravity closed successfully");
             return Ok(());
         }
@@ -971,7 +1010,7 @@ pub fn close_antigravity(timeout_secs: u64, target_ide: Option<&str>) -> Result<
     }
 
     // If still running after 3 seconds, perform one last sweep kill on all remaining PIDs
-    let remaining_pids = get_antigravity_pids(target_ide);
+    let remaining_pids = get_antigravity_pids(target_ide)?;
     if !remaining_pids.is_empty() {
         crate::modules::logger::log_warn(&format!(
             "Still running after timeout, attempting final sweep kill on PIDs: {:?}",
@@ -990,7 +1029,7 @@ pub fn close_antigravity(timeout_secs: u64, target_ide: Option<&str>) -> Result<
         thread::sleep(Duration::from_millis(300));
     }
 
-    if is_antigravity_running(target_ide) {
+    if try_is_antigravity_running(target_ide)? {
         return Err(
             "Unable to close Antigravity process, please close manually and retry".to_string(),
         );
@@ -1297,8 +1336,13 @@ pub fn start_antigravity(target_ide: Option<&str>) -> Result<(), String> {
 }
 
 fn get_process_info(target_ide: Option<&str>) -> (Option<std::path::PathBuf>, Option<Vec<String>>) {
-    let mut system = System::new_all();
-    system.refresh_all();
+    let system = match process_snapshot() {
+        Ok(system) => system,
+        Err(error) => {
+            crate::modules::logger::log_error(&error);
+            return (None, None);
+        }
+    };
 
     let current_exe = get_current_exe_path();
     let current_pid = std::process::id();
@@ -1642,6 +1686,72 @@ pub fn get_antigravity_cli_executable_path() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_snapshot_enumerates_current_process() -> Result<(), String> {
+        let system = process_snapshot()?;
+        assert!(system
+            .process(sysinfo::Pid::from_u32(std::process::id()))
+            .is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn kill_targets_exclude_roots_ancestors_and_unrelated_processes() {
+        let parents = [
+            (1, None),
+            (10, Some(1)),
+            (11, Some(10)),
+            (12, Some(11)),
+            (20, Some(1)),
+            (21, Some(20)),
+        ];
+        let mut targets = descendant_pids(&[10], &parents);
+        targets.sort_unstable();
+        assert_eq!(targets, vec![11, 12]);
+        assert!(descendant_pids(&[], &parents).is_empty());
+    }
+
+    #[test]
+    fn kill_targets_handle_cycles_and_overlapping_roots_once() {
+        let parents = [
+            (10, Some(12)),
+            (11, Some(10)),
+            (12, Some(11)),
+            (13, Some(12)),
+        ];
+        let mut targets = descendant_pids(&[10, 11, 10], &parents);
+        targets.sort_unstable();
+        assert_eq!(targets, vec![12, 13]);
+    }
+
+    #[test]
+    fn kill_targets_select_only_descendant_language_servers() {
+        let parents = [
+            (10, None),
+            (11, Some(10)),
+            (12, Some(11)),
+            (13, Some(10)),
+            (20, None),
+            (21, Some(20)),
+        ];
+        let processes = [
+            (10, "Antigravity.exe", ""),
+            (11, "node", ""),
+            (12, "language_server.exe", ""),
+            (13, "Antigravity Helper (Renderer)", ""),
+            (21, "language_server.exe", ""),
+        ];
+        let targets: Vec<_> = descendant_pids(&[10], &parents)
+            .into_iter()
+            .filter(|pid| {
+                processes
+                    .iter()
+                    .any(|(id, name, exe)| id == pid && is_language_server_process(name, exe))
+            })
+            .collect();
+        assert_eq!(targets, vec![12]);
+    }
 
     #[test]
     fn test_is_helper_process_detection() {
