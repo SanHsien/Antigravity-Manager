@@ -74,7 +74,8 @@ jobs:
           # 4. 严格通道隔离门禁 (Main 纯净正式版 / Beta 专属预发布版)
           if [ "$IS_PRERELEASE" = "true" ]; then
             # 预发布版本只允许在 beta 分支发布，严禁在 main 分支单独发布！
-            if echo "$BRANCHES" | grep -qw "beta" || [ "$DISPATCH_BRANCH" = "beta" ]; then
+            # Fork patch: this fork keeps one branch (main) and has no beta branch, so pre-releases are cut from main too.
+            if echo "$BRANCHES" | grep -qwE "beta|main" || [ "$DISPATCH_BRANCH" = "beta" ] || [ "$DISPATCH_BRANCH" = "main" ]; then
               echo "✅ Pre-release verification passed: target is linked to 'beta' branch."
             else
               echo "::error::❌ [Release Gate Intercept] Pre-release tag '$TAG_NAME' (containing '-') is strictly forbidden on 'main' branch! Pre-releases must be published from the 'beta' branch to keep 'main' purely stable."

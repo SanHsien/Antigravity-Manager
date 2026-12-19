@@ -3,6 +3,14 @@
 > Complete version history for Antigravity Tools. Return to project home at [README_EN.md](README_EN.md).
 
 *   **Version History**:
+    *   **v5.0.1-rc.1 (2026-12-19, test build)**:
+        -   **[Windows account switch]** Antigravity 2.40+ keeps its login in `gemini:antigravity-unified`; switching now writes and reads back that credential, older Antigravity unaffected (ports upstream #4315, #4285).
+        -   **[agy credentials]** Windows agy uses its own credential file instead of rewriting the shared login files (#4251).
+        -   **[Proxy fixes]** Gemini dynamic thinking budget -1 handling (#4014); at most 512 cached tool calls per WebSocket connection (#4089).
+        -   **[Accessibility]** Account view buttons and the page-size selector are labelled for screen readers (#4182, #4183).
+        -   **[Updater signing]** Uses this fork's own updater key; v5.0.0 users must install this version manually once.
+        -   Also includes every fix in the v5.0.1 draft below.
+
     *   **v5.0.1 (release notes draft; not yet published)**:
         -   **[Proxy hardening]** While authentication is off (the default), the proxy no longer accepts browser requests from other web sites: a request with an `Origin` header that is not loopback or the desktop app itself gets `403`, and the `GET /v1/responses` WebSocket upgrade is checked the same way; CORS changed from any origin to those origins only. Command-line clients that send no `Origin` (Claude Code, Codex, curl) are unaffected, and nothing changes while authentication is on. To call the proxy from a page on another origin, turn on API key authentication or list the origin in `ABV_ALLOWED_ORIGINS`. Large requests also use less memory: the monitor reads only the `model` field instead of parsing the whole body; the Claude endpoint no longer copies the body twice; the WebSocket message limit now equals `ABV_MAX_BODY_SIZE`; and the total size of large bodies handled at once is capped (`ABV_MAX_INFLIGHT_BODY_BYTES`, default: the per-request limit), queueing beyond that and answering `503` after 60 seconds (REVIEW section 40).
         -   **[429 retries and account recovery]** Use the larger delay from `Retry-After` and the response body, including `resets in` and multiple details entries. Expired validation blocks can refresh quotas again; manually disabled accounts stay disabled (`49204cba`, `c6d53b62`; REVIEW 00.2 P1/P4).
