@@ -122,21 +122,17 @@ jobs:
       - name: Install frontend dependencies
         run: npm install --legacy-peer-deps
 
-      - name: Disable updater artifacts without signing key
+      - name: Require updater signing key
         shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
-          if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
-            Write-Host "Updater signing key is configured; keeping updater artifacts enabled."
-            exit 0
+          # Fork patch: an unsigned updater.json makes installed copies reject every update (minisign check),
+          # so a release without the signing key must fail instead of shipping updater artifacts with no signature.
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            Write-Error "TAURI_SIGNING_PRIVATE_KEY secret is missing; refusing to build an unsigned release."
+            exit 1
           }
-
-          $configPath = "src-tauri/tauri.conf.json"
-          $config = Get-Content -Raw $configPath | ConvertFrom-Json
-          $config.bundle.createUpdaterArtifacts = $false
-          $config | ConvertTo-Json -Depth 32 | Set-Content -Path $configPath -Encoding UTF8
-          Write-Host "No updater signing key configured; disabled updater artifacts for this build."
 
       # 预发布版本降级为仅 NSIS：WiX (MSI) 要求版本号预发布段为纯数字 (≤65535)，
       # 无法打包 SemVer 预发布串 (如 4.7.14-beta)；NSIS 无此限制。正式版保持默认 bundle 不变。
