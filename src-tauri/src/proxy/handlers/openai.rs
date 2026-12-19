@@ -6222,14 +6222,34 @@ pub fn insert_cached_tool_call(call_id: String, item: Value) {
     }
 }
 
-#[derive(Debug, Clone)]
+const WEBSOCKET_SESSION_TOOL_CACHE_MAX: usize = 512;
 
+#[derive(Debug, Clone)]
 struct WebsocketSessionState {
     last_request: Option<Value>,
     last_response_output: Value,
     last_response_id: String,
     last_response_pending_tool_call_ids: Vec<String>,
     tool_call_cache: std::collections::HashMap<String, Value>,
+    tool_call_cache_order: std::collections::VecDeque<String>,
+}
+
+impl WebsocketSessionState {
+    fn insert_tool_call(&mut self, call_id: String, item: Value) {
+        if call_id.is_empty() {
+            return;
+        }
+        let is_new = self.tool_call_cache.insert(call_id.clone(), item).is_none();
+        if is_new {
+            self.tool_call_cache_order.push_back(call_id);
+        }
+        while self.tool_call_cache.len() > WEBSOCKET_SESSION_TOOL_CACHE_MAX {
+            let Some(oldest) = self.tool_call_cache_order.pop_front() else {
+                break;
+            };
+            self.tool_call_cache.remove(&oldest);
+        }
+    }
 }
 
 pub async fn handle_responses_websocket(
@@ -6252,6 +6272,7 @@ async fn handle_websocket_session(mut socket: WebSocket, headers: HeaderMap, sta
         last_response_id: String::new(),
         last_response_pending_tool_call_ids: Vec::new(),
         tool_call_cache: std::collections::HashMap::new(),
+        tool_call_cache_order: Default::default(),
     };
 
     while let Some(msg_result) = socket.recv().await {
@@ -6782,6 +6803,7 @@ mod websocket_tool_schema_tests {
             last_response_id: String::new(),
             last_response_pending_tool_call_ids: Vec::new(),
             tool_call_cache: std::collections::HashMap::new(),
+            tool_call_cache_order: Default::default(),
         }
     }
 
@@ -6791,6 +6813,7 @@ mod websocket_tool_schema_tests {
             last_response_output: json!([{ "sentinel": "output" }]),
             last_response_id: "sentinel-response".to_string(),
             last_response_pending_tool_call_ids: vec!["sentinel-call".to_string()],
+            tool_call_cache_order: ["sentinel-call".to_string()].into(),
             tool_call_cache: [("sentinel-call".to_string(), json!({ "sentinel": true }))]
                 .into_iter()
                 .collect(),
@@ -7618,9 +7641,7 @@ async fn finalize_ws_events(
 
             let tc_val = item_obj.clone();
 
-            session_state
-                .tool_call_cache
-                .insert(call_id.clone(), tc_val.clone());
+            session_state.insert_tool_call(call_id.clone(), tc_val.clone());
             insert_cached_tool_call(call_id.clone(), tc_val.clone());
             output_items.push(tc_val);
         }
@@ -7939,4 +7960,34 @@ async fn try_compress_openai_with_summary(
     let mut forked_request = original_request.clone();
     forked_request.messages = forked_messages;
     Ok(forked_request)
+}
+
+#[cfg(test)]
+mod ws_session_cache_tests {
+    use super::*;
+
+    #[test]
+    fn websocket_session_tool_call_cache_enforces_fifo_cap() {
+        let mut session_state = WebsocketSessionState {
+            last_request: None,
+            last_response_output: json!([]),
+            last_response_id: String::new(),
+            last_response_pending_tool_call_ids: Vec::new(),
+            tool_call_cache: std::collections::HashMap::new(),
+            tool_call_cache_order: std::collections::VecDeque::new(),
+        };
+
+        for i in 0..1000 {
+            session_state.insert_tool_call(format!("call_{i}"), json!({ "idx": i }));
+        }
+
+        assert_eq!(
+            session_state.tool_call_cache.len(),
+            WEBSOCKET_SESSION_TOOL_CACHE_MAX
+        );
+        assert!(!session_state.tool_call_cache.contains_key("call_0"));
+        assert!(!session_state.tool_call_cache.contains_key("call_487"));
+        assert!(session_state.tool_call_cache.contains_key("call_488"));
+        assert!(session_state.tool_call_cache.contains_key("call_999"));
+    }
 }

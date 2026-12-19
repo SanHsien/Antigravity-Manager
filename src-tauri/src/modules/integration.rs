@@ -1,3 +1,11 @@
+#[cfg(target_os = "windows")]
+mod unified;
+
+// Classic must restart the host to reload the unified session (#4285).
+fn can_hot_switch(is_ide: bool, running: bool) -> bool {
+    is_ide && running
+}
+
 use crate::models::Account;
 use crate::modules::{db, device, process, version};
 use std::fs;
@@ -132,7 +140,7 @@ fn apply_account_credentials(
     if use_keyring {
         // ================== 最新版 Antigravity 原生应用逻辑 (>= 2.0.0) ==================
         // 2.1 写入系统 Keychain/Keyring
-        if let Err(keyring_err) = write_to_system_keyring(account) {
+        if let Err(keyring_err) = write_to_system_keyring(account, true) {
             // 如果写入系统 Keyring 失败（例如 Linux 下未安装 secret-tool 或无桌面会话 D-Bus）
             // 检查本地是否存在可用的 SQLite 数据库，若存在则自动降级回退到 SQLite 注入，确保账号切换顺利完成
             let db_fallback = if let Ok(db_path) = db::get_db_path(effective_target) {
@@ -228,7 +236,14 @@ impl SystemIntegration for DesktopIntegration {
         ));
 
         if target_ide == Some("agy") {
-            write_to_system_keyring(account)?;
+            #[cfg(target_os = "windows")]
+            unified::sync(account, None)?;
+            write_to_system_keyring(account, !cfg!(target_os = "windows"))?;
+            #[cfg(target_os = "windows")]
+            {
+                let home = dirs::home_dir().ok_or("Cannot locate home for agy CLI")?;
+                write_agy_cli_token(&home.join(".gemini"), account)?;
+            }
 
             if let Ok(storage_path) = device::get_storage_path(target_ide) {
                 if let Some(ref profile) = account.device_profile {
@@ -299,7 +314,10 @@ impl SystemIntegration for DesktopIntegration {
         let mut hot_switch = false;
         let mut credentials_applied = false;
 
-        if is_ide && running {
+        #[cfg(target_os = "windows")]
+        let unified_written = unified::sync(account, active_exe_path.as_deref())?;
+
+        if can_hot_switch(is_ide, running) {
             apply_account_credentials(
                 account,
                 effective_target,
@@ -356,6 +374,13 @@ impl SystemIntegration for DesktopIntegration {
         }
 
         // 凭据写入（热切号已在终止子进程之前完成，避免重复写入；完整重启路径保持「先杀后写」）
+        // Classic may flush the previous session during shutdown.
+        #[cfg(target_os = "windows")]
+        if unified_written && running && !hot_switch {
+            if !unified::sync(account, active_exe_path.as_deref())? {
+                return Err("Unified credential disappeared during restart".into());
+            }
+        }
         if !credentials_applied {
             apply_account_credentials(
                 account,
@@ -408,7 +433,10 @@ impl SystemIntegration for DesktopIntegration {
 }
 
 /// 辅助方法：向宿主操作系统的 Keychain/Credentials Manager 写入 Token
-fn write_to_system_keyring(account: &crate::models::Account) -> Result<(), String> {
+fn write_to_system_keyring(
+    account: &crate::models::Account,
+    sync_shared: bool,
+) -> Result<(), String> {
     // 1. 构建 Token 的 JSON Payload，并将过期时间戳格式化为符合 RFC3339 的带微秒格式
     let expiry_datetime = chrono::DateTime::from_timestamp(account.token.expiry_timestamp, 0)
         .unwrap_or_else(|| chrono::Utc::now());
@@ -486,80 +514,8 @@ fn write_to_system_keyring(account: &crate::models::Account) -> Result<(), Strin
 
     #[cfg(target_os = "windows")]
     {
-        // 2.2 Windows Credential Manager direct Win32 API calls to write raw UTF-8 bytes
-        use std::os::windows::ffi::OsStrExt;
-        use std::ptr;
-
-        #[repr(C)]
-        struct FILETIME {
-            dw_low_date_time: u32,
-            dw_high_date_time: u32,
-        }
-
-        #[repr(C)]
-        struct CREDENTIALW {
-            flags: u32,
-            cred_type: u32,
-            target_name: *const u16,
-            comment: *const u16,
-            last_written: FILETIME,
-            credential_blob_size: u32,
-            credential_blob: *const u8,
-            persist: u32,
-            attribute_count: u32,
-            attributes: *const std::ffi::c_void,
-            target_alias: *const u16,
-            user_name: *const u16,
-        }
-
-        #[link(name = "advapi32")]
-        extern "system" {
-            fn CredWriteW(credential: *const CREDENTIALW, flags: u32) -> i32;
-            fn CredDeleteW(target_name: *const u16, type_: u32, flags: u32) -> i32;
-        }
-
-        let target = "gemini:antigravity";
-        let user = "antigravity";
-        let secret = payload_json.as_bytes();
-
-        let target_wide: Vec<u16> = std::ffi::OsStr::new(target)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-
-        let user_wide: Vec<u16> = std::ffi::OsStr::new(user)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-
-        let cred = CREDENTIALW {
-            flags: 0,
-            cred_type: 1, // CRED_TYPE_GENERIC
-            target_name: target_wide.as_ptr(),
-            comment: ptr::null(),
-            last_written: FILETIME {
-                dw_low_date_time: 0,
-                dw_high_date_time: 0,
-            },
-            credential_blob_size: secret.len() as u32,
-            credential_blob: secret.as_ptr(),
-            persist: 2, // CRED_PERSIST_LOCAL_MACHINE
-            attribute_count: 0,
-            attributes: ptr::null(),
-            target_alias: ptr::null(),
-            user_name: user_wide.as_ptr(),
-        };
-
-        unsafe {
-            // Delete first to ensure we write clean
-            let _ = CredDeleteW(target_wide.as_ptr(), 1, 0);
-
-            let res = CredWriteW(&cred, 0);
-            if res == 0 {
-                let err = std::io::Error::last_os_error();
-                return Err(format!("Windows CredWriteW failed: {}", err));
-            }
-        }
+        // CredWriteW replaces the target without deleting the old credential first.
+        unified::write("gemini:antigravity", "antigravity", &payload_json)?;
     }
 
     #[cfg(target_os = "linux")]
@@ -650,7 +606,9 @@ fn write_to_system_keyring(account: &crate::models::Account) -> Result<(), Strin
         let default_res = store_to_collection(None, payload_json.as_bytes());
 
         // 尝试优先同步写入本地文件凭据 (~/.gemini/oauth_creds.json)
-        let _ = write_to_file_credentials(account);
+        if sync_shared {
+            let _ = write_to_file_credentials(account);
+        }
 
         // 若两者均失败，则返回错误；若至少一个成功，则记录并继续
         if login_res.is_err() && default_res.is_err() {
@@ -672,11 +630,72 @@ fn write_to_system_keyring(account: &crate::models::Account) -> Result<(), Strin
     );
 
     // 同步写入 ~/.gemini/ 目录下的文件凭据，兼容 SSH 会话、容器环境和无 Keyring/D-Bus 场景
-    if let Err(e) = write_to_file_credentials(account) {
-        crate::modules::logger::log_warn(&format!("[Desktop] File credential sync warning: {}", e));
+    if sync_shared {
+        if let Err(e) = write_to_file_credentials(account) {
+            crate::modules::logger::log_warn(&format!(
+                "[Desktop] File credential sync warning: {}",
+                e
+            ));
+        }
     }
 
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn build_agy_oauth_token_file(account: &crate::models::Account) -> Result<String, String> {
+    let expiry_secs = if account.token.expiry_timestamp > 10_000_000_000 {
+        account.token.expiry_timestamp / 1000
+    } else {
+        account.token.expiry_timestamp
+    };
+    let expiry_datetime =
+        chrono::DateTime::from_timestamp(expiry_secs, 0).unwrap_or_else(|| chrono::Utc::now());
+    let expiry_str = expiry_datetime.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+
+    #[derive(serde::Serialize)]
+    struct AgyTokenDetails {
+        access_token: String,
+        token_type: String,
+        refresh_token: String,
+        expiry: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expires_in: Option<i64>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct AgyOAuthTokenFile {
+        token: AgyTokenDetails,
+        auth_method: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id_token_email: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id_token: Option<String>,
+    }
+
+    let agy_token = AgyOAuthTokenFile {
+        token: AgyTokenDetails {
+            access_token: account.token.access_token.clone(),
+            token_type: "Bearer".to_string(),
+            refresh_token: account.token.refresh_token.clone(),
+            expiry: expiry_str,
+            expires_in: Some(3599),
+        },
+        auth_method: "consumer".to_string(),
+        id_token_email: Some(account.email.clone()),
+        id_token: account.token.id_token.clone(),
+    };
+
+    serde_json::to_string_pretty(&agy_token)
+        .map_err(|e| format!("Failed to serialize agy token file: {}", e))
+}
+
+#[cfg(target_os = "windows")]
+fn write_agy_cli_token(root: &std::path::Path, account: &Account) -> Result<(), String> {
+    let dir = root.join("antigravity-cli");
+    let payload = build_agy_oauth_token_file(account)?;
+    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create agy credential directory: {e}"))?;
+    crate::utils::fs::write_atomic(&dir.join("antigravity-oauth-token"), payload.as_bytes())
 }
 
 /// 辅助方法：同步写入本地文件凭据 (~/.gemini/oauth_creds.json 以及 ~/.gemini/google_accounts.json)
@@ -836,68 +855,11 @@ pub fn read_from_system_keyring() -> Result<crate::modules::migration::ImportedO
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use std::ptr;
-
-        #[repr(C)]
-        struct FILETIME {
-            dw_low_date_time: u32,
-            dw_high_date_time: u32,
-        }
-
-        #[repr(C)]
-        struct CREDENTIALW {
-            flags: u32,
-            cred_type: u32,
-            target_name: *const u16,
-            comment: *const u16,
-            last_written: FILETIME,
-            credential_blob_size: u32,
-            credential_blob: *mut u8,
-            persist: u32,
-            attribute_count: u32,
-            attributes: *const std::ffi::c_void,
-            target_alias: *const u16,
-            user_name: *const u16,
-        }
-
-        #[link(name = "advapi32")]
-        extern "system" {
-            fn CredReadW(
-                target_name: *const u16,
-                type_: u32,
-                flags: u32,
-                credential: *mut *mut CREDENTIALW,
-            ) -> i32;
-            fn CredFree(buffer: *mut std::ffi::c_void);
-        }
-
-        let target = "gemini:antigravity";
-        let target_wide: Vec<u16> = std::ffi::OsStr::new(target)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-
-        let mut cred_ptr: *mut CREDENTIALW = ptr::null_mut();
-        unsafe {
-            let res = CredReadW(target_wide.as_ptr(), 1, 0, &mut cred_ptr);
-            if res == 0 || cred_ptr.is_null() {
-                if let Ok(file_state) = read_from_file_credentials() {
-                    return Ok(file_state);
-                }
-                return Err("No credential found in Windows Credential Manager".to_string());
-            }
-
-            let cred = &*cred_ptr;
-            let blob = std::slice::from_raw_parts(
-                cred.credential_blob,
-                cred.credential_blob_size as usize,
-            );
-            let payload_str = String::from_utf8_lossy(blob).to_string();
-            CredFree(cred_ptr as *mut std::ffi::c_void);
-
-            return parse_keyring_payload(&payload_str);
-        }
+        return match unified::read("gemini:antigravity") {
+            Ok(Some(payload)) => parse_keyring_payload(&payload),
+            Ok(None) => read_from_file_credentials(),
+            Err(error) => read_from_file_credentials().map_err(|_| error),
+        };
     }
 
     #[cfg(target_os = "linux")]
@@ -1081,6 +1043,42 @@ impl SystemIntegration for SystemManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn agy_cli_preserves_shared_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let shared = root.join("oauth_creds.json");
+        fs::write(&shared, "unchanged").unwrap();
+        let token = crate::models::TokenData::new(
+            "test".into(),
+            "refresh".into(),
+            3600,
+            None,
+            None,
+            None,
+            false,
+            None,
+        );
+        let account = Account::new("id".into(), "test@example.invalid".into(), token);
+        write_agy_cli_token(root, &account).unwrap();
+        assert_eq!(fs::read_to_string(shared).unwrap(), "unchanged");
+        assert!(!root.join("google_accounts.json").exists());
+        let raw = fs::read_to_string(root.join("antigravity-cli/antigravity-oauth-token")).unwrap();
+        assert_eq!(
+            parse_keyring_payload(&raw).unwrap().refresh_token,
+            "refresh"
+        );
+    }
+
+    #[test]
+    fn unified_classic_always_restarts() {
+        assert!(!can_hot_switch(false, true));
+        assert!(!can_hot_switch(false, false));
+        assert!(can_hot_switch(true, true));
+        assert!(!can_hot_switch(true, false));
+    }
 
     #[test]
     fn test_parse_keyring_payload_nested_token() {

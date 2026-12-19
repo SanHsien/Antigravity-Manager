@@ -266,11 +266,16 @@ pub fn wrap_request_v2(
         })
         .and_then(|v| v.as_str());
 
-    let client_switch = crate::proxy::pipeline::extract_client_thinking_switch(
-        None,
-        client_budget.map(|b| if b <= 0 { 0 } else { b as u64 }),
-        client_level,
-    );
+    let client_include_thoughts = inner_request
+        .get("generationConfig")
+        .and_then(|gc| gc.get("thinkingConfig"))
+        .and_then(|tc| {
+            tc.get("includeThoughts")
+                .or_else(|| tc.get("include_thoughts"))
+        })
+        .and_then(Value::as_bool);
+    let client_switch =
+        gemini_thinking_switch(client_include_thoughts, client_budget, client_level);
     let is_client_disabled = is_client_control && client_switch.is_disabled();
 
     let is_under_v3 = crate::proxy::model_specs::is_gemini_under_v3(final_model_name)
@@ -287,13 +292,8 @@ pub fn wrap_request_v2(
             || lower_model.contains("thinking")
             || (crate::proxy::model_specs::is_gemini_v3_or_above(final_model_name) && !is_preview));
 
-    let has_explicit_thinking = inner_request
-        .get("generationConfig")
-        .and_then(|gc| gc.get("thinkingConfig"))
-        .and_then(|tc| tc.get("thinkingBudget"))
-        .and_then(|b| b.as_i64())
-        .map(|b| b > 0)
-        .unwrap_or(false);
+    let has_explicit_thinking =
+        client_include_thoughts != Some(false) && client_budget.is_some_and(|b| b != 0);
     let is_thinking_active = should_inject || has_explicit_thinking;
 
     if let Some(contents) = inner_request
@@ -646,7 +646,7 @@ pub fn wrap_request_v2(
             gen_config.insert("topP".to_string(), json!(1.0));
         }
 
-        if force_server_thinking {
+        if force_server_thinking && !is_client_control && client_include_thoughts != Some(false) {
             let default_budget =
                 crate::proxy::model_specs::get_thinking_budget(final_model_name, token);
             let thinking_config = gen_config
@@ -691,9 +691,9 @@ pub fn wrap_request_v2(
             })
             .and_then(|v| v.as_i64());
 
-        let client_switch = crate::proxy::pipeline::extract_client_thinking_switch(
-            None,
-            client_budget.map(|b| if b <= 0 { 0 } else { b as u64 }),
+        let client_switch = gemini_thinking_switch(
+            client_include_thoughts,
+            client_budget,
             client_level.as_deref(),
         );
 
@@ -2333,4 +2333,70 @@ mod tests {
         let tc = &wrapped["request"]["generationConfig"]["thinkingConfig"];
         assert_eq!(tc["thinkingBudget"], 4096);
     }
+    #[test]
+    fn test_gemini_negative_thinking_budget_preserves_thinking() {
+        let _lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::proxy::config::{
+            get_thinking_budget_config, update_thinking_budget_config, ThinkingBudgetConfig,
+            ThinkingControlSource,
+        };
+        struct Restore(ThinkingBudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                update_thinking_budget_config(self.0.clone());
+            }
+        }
+        let _restore = Restore(get_thinking_budget_config());
+        update_thinking_budget_config(ThinkingBudgetConfig {
+            control_source: ThinkingControlSource::Client,
+            ..Default::default()
+        });
+        // Client mode represents adaptive thinking without a fixed budget or level.
+        for config in [
+            json!({"thinkingBudget": -1}),
+            json!({"includeThoughts": true, "thinkingBudget": -1}),
+            json!({"thinking_budget": -1}),
+        ] {
+            for model in ["gemini-3-flash", "gemini-3.7-flash-high"] {
+                let req = json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":config}});
+                let wrapped = wrap_request(&req, "test-p", model, None, None, None);
+                assert_eq!(
+                    wrapped["request"]["generationConfig"]["thinkingConfig"],
+                    json!({"includeThoughts":true})
+                );
+            }
+        }
+        for config in [
+            json!({"thinkingBudget": 0}),
+            json!({"includeThoughts": true, "thinkingBudget": 0}),
+            json!({"includeThoughts": false, "thinkingBudget": -1}),
+            json!({"include_thoughts": false}),
+        ] {
+            let req = json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":config}});
+            let wrapped = wrap_request(&req, "test-p", "gemini-3-flash", None, None, None);
+            assert!(wrapped["request"]["generationConfig"]
+                .get("thinkingConfig")
+                .is_none());
+        }
+    }
+}
+
+fn gemini_thinking_switch(
+    client_include_thoughts: Option<bool>,
+    client_budget: Option<i64>,
+    client_level: Option<&str>,
+) -> crate::proxy::pipeline::ClientThinkingSwitch {
+    let client_thinking_type = match (client_include_thoughts, client_budget) {
+        (Some(false), _) | (_, Some(0)) => Some("disabled"),
+        (_, Some(b)) if b < 0 => Some("enabled"),
+        (Some(true), _) => Some("enabled"),
+        _ => None,
+    };
+    crate::proxy::pipeline::extract_client_thinking_switch(
+        client_thinking_type,
+        client_budget.and_then(|b| if b < 0 { None } else { Some(b as u64) }),
+        client_level,
+    )
 }

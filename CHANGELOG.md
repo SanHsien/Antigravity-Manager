@@ -1,5 +1,12 @@
 # 📝 更新日志 (Changelog)
 
+## 尚未發布（SanHsien fork）
+
+- Windows 切號會更新並回讀既有的 `gemini:antigravity-unified`，保留舊版相容性。Classic 完整重啟。若新版已有統一工作階段標記卻缺少憑證，請先在 Desktop 重新登入（#4315、#4285）。
+- Windows agy 使用專屬憑證檔，不再改寫共用登入檔（#4251）。系統憑證仍共用。
+- 修正 Gemini 動態思考預算 -1 的判斷（#4014），每條 WebSocket 連線最多快取 512 筆工具呼叫（#4089）。
+- 帳號檢視按鈕和每頁筆數選單可由螢幕閱讀器辨識（#4182、#4183）。
+
 > 完整版本历史记录。返回项目主页请查看 [README.md](README.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
