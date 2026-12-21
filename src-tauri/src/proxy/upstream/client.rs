@@ -72,8 +72,10 @@ const V1_INTERNAL_BASE_URL_SANDBOX: &str =
     "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal";
 
 const V1_INTERNAL_BASE_URL_FALLBACKS: [&str; 3] = [
-    V1_INTERNAL_BASE_URL_SANDBOX, // 优先级 1: Sandbox (已知有效且稳定)
-    V1_INTERNAL_BASE_URL_DAILY,   // 优先级 2: Daily (备用)
+    // 2026-12-19/21: Sandbox began rejecting normal accounts with an HTML "ÜberProxy: Error 403"
+    // page while Daily served them, so Daily goes first (upstream v5.0.7 order).
+    V1_INTERNAL_BASE_URL_DAILY,   // 优先级 1: Daily
+    V1_INTERNAL_BASE_URL_SANDBOX, // 优先级 2: Sandbox (备用)
     V1_INTERNAL_BASE_URL_PROD,    // 优先级 3: Prod (仅作为兜底)
 ];
 
@@ -304,6 +306,14 @@ impl UpstreamClient {
         status == StatusCode::REQUEST_TIMEOUT
             || status == StatusCode::NOT_FOUND
             || status.is_server_error()
+    }
+
+    /// Host-level 403 from Google's front end (an HTML "ÜberProxy" error page, not an API
+    /// error JSON). It says this host refused the request, not that the account is unusable,
+    /// so the next endpoint should be tried (2026-12-21 Sandbox incident).
+    fn is_host_level_forbidden(body: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(body);
+        text.contains("berProxy") && text.contains("Error 403")
     }
 
     /// Region-restricted 400 from one endpoint while another may still serve the
@@ -544,7 +554,7 @@ impl UpstreamClient {
                 let response = req_builder.send().await;
 
                 match response {
-                    Ok(resp) => {
+                    Ok(mut resp) => {
                         let status = resp.status();
                         if status.is_success() {
                             if idx > 0 {
@@ -565,6 +575,30 @@ impl UpstreamClient {
                                 response: resp,
                                 fallback_attempts,
                             });
+                        }
+
+                        if has_next && status == StatusCode::FORBIDDEN {
+                            let resp_headers = resp.headers().clone();
+                            let body = resp.bytes().await.unwrap_or_default();
+                            if Self::is_host_level_forbidden(&body) {
+                                let err_msg = format!(
+                                    "Upstream {} returned {} (host-level front-end rejection)",
+                                    base_url, status
+                                );
+                                tracing::warn!(
+                                    "Upstream host rejected the request at {} (method={}), trying next endpoint",
+                                    base_url,
+                                    method
+                                );
+                                fallback_attempts.push(FallbackAttemptLog {
+                                    endpoint_url: url.clone(),
+                                    status: Some(status.as_u16()),
+                                    error: err_msg.clone(),
+                                });
+                                last_err = Some(err_msg);
+                                continue;
+                            }
+                            resp = Self::rebuild_response(status, resp_headers, body);
                         }
 
                         // [NEW] 检测 403 错误 (Issue #3074)
@@ -776,6 +810,28 @@ mod tests {
         let other = br#"{"error":{"code":400,"message":"Invalid JSON payload received.","status":"INVALID_ARGUMENT"}}"#;
         assert!(!UpstreamClient::is_location_unsupported(other));
         assert!(!UpstreamClient::is_location_unsupported(b""));
+    }
+
+    // 2026-12-21: Sandbox answered an HTML "ÜberProxy: Error 403" page for normal accounts;
+    // that host-level page must fall through to the next endpoint, while an API 403 JSON
+    // (a real account refusal) must not.
+    #[test]
+    fn host_level_403_page_is_distinguished_from_api_403() {
+        let page = "<!DOCTYPE html>\n<title>&Uuml;berProxy: Error 403</title>".as_bytes();
+        let page_utf8 = "<title>ÜberProxy: Error 403</title>".as_bytes();
+        assert!(UpstreamClient::is_host_level_forbidden(page));
+        assert!(UpstreamClient::is_host_level_forbidden(page_utf8));
+        let api = br#"{"error":{"code":403,"message":"The caller does not have permission","status":"PERMISSION_DENIED"}}"#;
+        assert!(!UpstreamClient::is_host_level_forbidden(api));
+    }
+
+    #[test]
+    fn daily_endpoint_is_tried_before_sandbox() {
+        assert_eq!(
+            V1_INTERNAL_BASE_URL_FALLBACKS[0],
+            V1_INTERNAL_BASE_URL_DAILY
+        );
+        assert!(V1_INTERNAL_BASE_URL_FALLBACKS.contains(&V1_INTERNAL_BASE_URL_SANDBOX));
     }
 
     #[tokio::test]
