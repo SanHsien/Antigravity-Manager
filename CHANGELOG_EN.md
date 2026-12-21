@@ -3,6 +3,11 @@
 > Complete version history for Antigravity Tools. Return to project home at [README_EN.md](README_EN.md).
 
 *   **Version History**:
+    *   **v5.0.1-rc.4 (2026-12-21, test build)**:
+        -   **[Current account]** Ports upstream's per-client active-account detection: "current" and the dashboard greeting follow the account actually signed in to Antigravity (on Windows, the `gemini:antigravity-unified` credential), falling back to this tool's last switch.
+        -   **[Account recovery]** Ports upstream's account-lock classification and recovery probing: accounts wrongly marked forbidden / proxy-disabled are re-probed and unlocked on success; manually disabled accounts are left alone. Probing uses a little model quota.
+        -   **[Endpoints]** Uses upstream's Daily -> Sandbox order and HTML / region error recognition, replacing the fork's own rc.2 / rc.3 versions.
+
     *   **v5.0.1-rc.3 (2026-12-21, test build)**:
         -   **[Warmup 403 fix]** Warmup and proxied requests try the Daily host first; Google's HTML "ÜberProxy: Error 403" page now moves on to the next host instead of marking free accounts forbidden. A real API 403 is still reported.
         -   **[Update check]** The manual update check reads this fork's releases, not upstream's.
