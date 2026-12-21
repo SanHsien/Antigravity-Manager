@@ -615,6 +615,7 @@ mod tests {
             ],
             current_account_id: Some("acc-1".to_string()),
             current_target_ide: None,
+            ..Default::default()
         };
 
         // Save the index
@@ -678,6 +679,7 @@ mod tests {
             }],
             current_account_id: None,
             current_target_ide: None,
+            ..Default::default()
         };
         save_account_index_in_dir(dir.path(), &index).unwrap();
 
@@ -872,6 +874,38 @@ mod tests {
     }
 
     #[test]
+    fn healthy_probe_must_not_clear_a_concurrent_lock() {
+        let before = forbidden_test_account();
+        let mut current = before.clone();
+        assert!(same_lock_state(&current, &before));
+        current.validation_blocked = true;
+        assert!(!same_lock_state(&current, &before));
+        current = before.clone();
+        current.manual_proxy_disabled = true;
+        assert!(!same_lock_state(&current, &before));
+    }
+
+    #[test]
+    fn recovery_respects_manual_and_unrelated_proxy_locks() {
+        for (manual, reason, disabled) in [
+            (false, Some("Forbidden (403): ÜberProxy: Error 403"), false),
+            (false, None, false),
+            (true, None, true),
+            (true, Some("Forbidden (403): VALIDATION_REQUIRED"), true),
+            (false, Some("quota_protection"), true),
+            (false, Some("用户手动禁用"), true),
+        ] {
+            let mut account = forbidden_test_account();
+            account.proxy_disabled = true;
+            account.manual_proxy_disabled = manual;
+            account.proxy_disabled_reason = reason.map(String::from);
+            recover_after_quota_success(&mut account);
+            assert_eq!(account.proxy_disabled, disabled);
+            assert!(!account.quota.unwrap().is_forbidden);
+        }
+    }
+
+    #[test]
     fn task_batch_refresh_skips_forbidden_account_while_validation_block_active() {
         let now = 1_000_000;
         let mut account = forbidden_test_account();
@@ -900,14 +934,14 @@ mod tests {
     }
 
     #[test]
-    fn task_batch_refresh_keeps_skipping_plain_forbidden_account() {
+    fn task_batch_refresh_reprobes_plain_forbidden_account() {
         let now = 1_000_000;
         let mut account = forbidden_test_account();
-        assert!(should_skip_forbidden_in_batch_refresh(&account, now));
+        assert!(!should_skip_forbidden_in_batch_refresh(&account, now));
 
         account.proxy_disabled = true;
         account.disabled = true;
-        assert!(should_skip_forbidden_in_batch_refresh(&account, now));
+        assert!(!should_skip_forbidden_in_batch_refresh(&account, now));
     }
 
     #[test]
@@ -1572,6 +1606,9 @@ fn rebuild_index_from_accounts_in_dir(data_dir: &PathBuf) -> Result<AccountIndex
         accounts: summaries,
         current_account_id,
         current_target_ide: None,
+        current_classic_account_id: None,
+        current_ide_account_id: None,
+        current_agy_account_id: None,
     })
 }
 
@@ -2226,21 +2263,106 @@ fn mark_validation_blocked(account: &mut Account, reason: &str) {
     }
 }
 
-fn clear_validation_blocked(account: &mut Account) {
-    if !account.validation_blocked {
-        return;
+fn is_model_scoped_forbidden_reason(reason: &str) -> bool {
+    let lower = reason.to_lowercase();
+    if lower.contains("validation_required")
+        || lower.contains("challenge")
+        || lower.contains("verify your account")
+        || lower.contains("location")
+        || lower.contains("quota project")
+    {
+        return false;
     }
+    crate::models::account::forbidden_model_scope(reason).is_some() || lower.contains("model")
+}
+fn needs_lock_check(account: &Account) -> bool {
+    account.validation_blocked
+        || account.quota.as_ref().is_some_and(|q| q.is_forbidden)
+        || (account.proxy_disabled
+            && account
+                .proxy_disabled_reason
+                .as_deref()
+                .is_some_and(|reason| {
+                    use crate::models::account::*;
+                    matches!(
+                        classify_lock_reason(reason),
+                        AccountLockKind::HardForbidden | AccountLockKind::Validation
+                    ) || is_non_account_403_error(reason)
+                }))
+}
 
-    account.validation_blocked = false;
-    account.validation_blocked_until = None;
-    account.validation_blocked_reason = None;
-    account.validation_url = None;
-    if let Err(e) = save_account(account) {
-        crate::modules::logger::log_warn(&format!(
-            "Failed to clear validation_blocked state for {}: {}",
-            account.email, e
-        ));
+fn same_lock_state(current: &Account, before: &Account) -> bool {
+    let snapshot = |account: &Account| {
+        account
+            .quota
+            .as_ref()
+            .map(|q| (q.forbidden_reason.clone(), q.is_forbidden, q.last_updated))
+    };
+    !current.disabled
+        && current.manual_proxy_disabled == before.manual_proxy_disabled
+        && current.proxy_disabled == before.proxy_disabled
+        && current.proxy_disabled_at == before.proxy_disabled_at
+        && current.proxy_disabled_reason == before.proxy_disabled_reason
+        && current.validation_blocked == before.validation_blocked
+        && current.validation_blocked_until == before.validation_blocked_until
+        && current.validation_blocked_reason == before.validation_blocked_reason
+        && current.validation_url == before.validation_url
+        && snapshot(current) == snapshot(before)
+}
+
+fn commit_healthy_probe(before: &Account) -> Result<bool, String> {
+    let _guard = lock_account_file_updates()?;
+    let mut current = load_account(&before.id)?;
+    if !same_lock_state(&current, before) {
+        return Ok(false);
     }
+    recover_after_quota_success(&mut current);
+    save_account(&current)?;
+    Ok(true)
+}
+
+// Only a successful inference probe can clear account-level locks. Re-read under
+// the writer lock after the network call so concurrent user changes survive.
+async fn finish_quota_refresh(account: &Account, mut fresh: QuotaData) -> QuotaData {
+    if fresh.is_forbidden || account.disabled || !needs_lock_check(account) {
+        return fresh;
+    }
+    let reasons = [
+        account.proxy_disabled_reason.as_deref(),
+        account
+            .quota
+            .as_ref()
+            .and_then(|q| q.forbidden_reason.as_deref()),
+    ];
+    let scoped = reasons
+        .into_iter()
+        .flatten()
+        .filter(|reason| !crate::models::account::is_non_account_403_error(reason))
+        .any(is_model_scoped_forbidden_reason);
+    let healthy = !scoped
+        && crate::modules::quota::probe_account_ban(
+            &account.token.access_token,
+            account.token.project_id.as_deref(),
+            Some(&account.id),
+            &fresh,
+        )
+        .await;
+    if healthy {
+        match commit_healthy_probe(account) {
+            Ok(true) => return fresh,
+            Ok(false) => {}
+            Err(error) => {
+                crate::modules::logger::log_warn(&format!("Failed to apply account probe: {error}"))
+            }
+        }
+    }
+    fresh.is_forbidden = true;
+    fresh.forbidden_reason = account
+        .quota
+        .as_ref()
+        .and_then(|q| q.forbidden_reason.clone())
+        .or_else(|| account.proxy_disabled_reason.clone());
+    fresh
 }
 
 /// Get device profile info: current storage.json + account bound profile
@@ -2437,13 +2559,230 @@ pub fn set_current_account_id_with_target(
     let mut index = load_account_index()?;
     index.current_account_id = Some(account_id.to_string());
     index.current_target_ide = target_ide.map(|s| s.to_string());
+    match target_ide {
+        Some("classic") => index.current_classic_account_id = Some(account_id.to_string()),
+        Some("ide") => index.current_ide_account_id = Some(account_id.to_string()),
+        Some("agy") => index.current_agy_account_id = Some(account_id.to_string()),
+        _ => {
+            index.current_classic_account_id = Some(account_id.to_string());
+        }
+    }
     save_account_index(&index)
+}
+
+/// 智能探查并获取经典款、Antigravity IDE、Antigravity CLI 三大客户端当前各自生效的账号状态
+pub fn detect_active_clients_status() -> Result<crate::models::ActiveClientsStatus, String> {
+    let index = load_account_index()?;
+    let mut status = crate::models::ActiveClientsStatus {
+        classic_account_id: None,
+        classic_email: None,
+        ide_account_id: index.current_ide_account_id.clone(),
+        ide_email: None,
+        agy_account_id: index.current_agy_account_id.clone(),
+        agy_email: None,
+    };
+
+    // [FIX #3726] 针对探测出的外部 refresh_token 进行快速按需匹配（彻底杜绝全量加载数百个小文件与 SQLite 密集查询）
+    let find_email_by_id = |id: &str| -> Option<String> {
+        index
+            .accounts
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.email.clone())
+    };
+
+    let find_by_rt = |rt: &str| -> Option<(String, String)> {
+        if rt.is_empty() {
+            return None;
+        }
+
+        // 优先在当前已知的候选账号中极速比对（绝大多数情况下命中，仅需读取 1~2 个小文件）
+        let candidates = [
+            index.current_ide_account_id.as_deref(),
+            index.current_classic_account_id.as_deref(),
+            index.current_agy_account_id.as_deref(),
+            index.current_account_id.as_deref(),
+        ];
+        for candidate_id in candidates.into_iter().flatten() {
+            if let Ok(acc) = load_account(candidate_id) {
+                if acc.token.refresh_token == rt {
+                    return Some((acc.id, acc.email));
+                }
+            }
+        }
+
+        // 未命中候选时，遍历索引进行懒加载匹配，找到即停
+        for summary in &index.accounts {
+            if let Ok(acc) = load_account(&summary.id) {
+                if acc.token.refresh_token == rt {
+                    return Some((acc.id, acc.email));
+                }
+            }
+        }
+        None
+    };
+
+    // 1. 探测 IDE 款当前账号 (state.vscdb)
+    if let Ok(db_path) = crate::modules::db::get_db_path(Some("ide")) {
+        if db_path.exists() {
+            if let Ok(oauth_state) =
+                crate::modules::migration::extract_oauth_state_from_file(&db_path)
+            {
+                if let Some((acc_id, acc_email)) = find_by_rt(&oauth_state.refresh_token) {
+                    status.ide_account_id = Some(acc_id);
+                    status.ide_email = Some(acc_email);
+                }
+            }
+        }
+    }
+    if status.ide_account_id.is_none() {
+        if let Some(ref id) = index.current_ide_account_id {
+            status.ide_account_id = Some(id.clone());
+            status.ide_email = find_email_by_id(id);
+        }
+    } else if status.ide_email.is_none() {
+        if let Some(ref id) = status.ide_account_id {
+            if let Some(email) = find_email_by_id(id) {
+                status.ide_email = Some(email);
+            }
+        }
+    }
+
+    // 2. 读取底层凭据
+    // CLI 专属独立文件凭据 (~/.gemini/antigravity-cli/antigravity-oauth-token)
+    let cli_file_acc = crate::modules::integration::read_antigravity_cli_credentials()
+        .first()
+        .and_then(|st| find_by_rt(&st.refresh_token));
+
+    // 经典款旧版 SQLite 数据库 (Antigravity < 2.0.0)
+    let classic_db_acc = crate::modules::db::get_db_path(Some("classic"))
+        .ok()
+        .filter(|p| p.exists())
+        .and_then(|p| crate::modules::migration::extract_oauth_state_from_file(&p).ok())
+        .and_then(|st| find_by_rt(&st.refresh_token));
+
+    // 判断经典款是否为 2.0+ 原生版本（>= 2.0.0 使用 Keyring，< 2.0.0 使用 SQLite）
+    let is_classic_v2 =
+        crate::modules::version::get_antigravity_version_with_path(Some("classic"), None)
+            .map(|v| {
+                crate::modules::version::compare_version(&v.short_version, "2.0.0")
+                    != std::cmp::Ordering::Less
+            })
+            .unwrap_or(true);
+
+    // 系统钥匙串（Keyring / Secret Service）：Antigravity 2.0+ 原生经典款与 CLI 共享的核心凭据
+    let keyring_acc = if is_classic_v2 || cli_file_acc.is_none() {
+        crate::modules::integration::read_from_system_keyring_only()
+            .ok()
+            .and_then(|st| find_by_rt(&st.refresh_token))
+    } else {
+        None
+    };
+
+    // Unified desktop credentials take precedence even after a CLI switch.
+    let desktop = if is_classic_v2 {
+        keyring_acc.clone()
+    } else {
+        classic_db_acc
+    };
+    if let Some((id, email)) = desktop {
+        status.classic_account_id = Some(id);
+        status.classic_email = Some(email);
+    }
+
+    // 4. 确定 CLI (agy) 当前账号
+    if let Some((ref c_id, ref c_email)) = cli_file_acc {
+        if index.current_target_ide.as_deref() == Some("agy")
+            || index.current_agy_account_id.as_deref() == Some(c_id)
+        {
+            status.agy_account_id = Some(c_id.clone());
+            status.agy_email = Some(c_email.clone());
+        }
+    }
+    if status.agy_email.is_none() {
+        if let Some((ref k_id, ref k_email)) = keyring_acc {
+            if index.current_target_ide.as_deref() == Some("agy")
+                || index.current_agy_account_id.as_deref() == Some(k_id)
+            {
+                status.agy_account_id = Some(k_id.clone());
+                status.agy_email = Some(k_email.clone());
+            }
+        }
+    }
+    if status.agy_account_id.is_none() {
+        if let Some(ref id) = index.current_agy_account_id {
+            status.agy_account_id = Some(id.clone());
+            status.agy_email = find_email_by_id(id);
+        }
+    } else if status.agy_email.is_none() {
+        if let Some(ref id) = status.agy_account_id {
+            if let Some(email) = find_email_by_id(id) {
+                status.agy_email = Some(email);
+            }
+        }
+    }
+
+    if status.classic_account_id.is_none() {
+        status.classic_account_id = index.current_account_id.clone();
+        status.classic_email = status
+            .classic_account_id
+            .as_deref()
+            .and_then(find_email_by_id);
+    }
+    Ok(status)
+}
+
+fn recover_after_quota_success(account: &mut Account) {
+    use crate::models::account::{classify_lock_reason, AccountLockKind};
+    if account.disabled {
+        return;
+    }
+    let had_forbidden = account.quota.as_ref().is_some_and(|q| q.is_forbidden);
+    let had_validation = account.validation_blocked
+        || account.validation_blocked_until.is_some()
+        || account.validation_blocked_reason.is_some()
+        || account.validation_url.is_some();
+    let proxy_reason_is_clearable =
+        account
+            .proxy_disabled_reason
+            .as_deref()
+            .is_some_and(|reason| {
+                matches!(
+                    classify_lock_reason(reason),
+                    AccountLockKind::HardForbidden | AccountLockKind::Validation
+                ) || crate::models::account::is_non_account_403_error(reason)
+            });
+    let had_clearable_proxy_lock = account.proxy_disabled
+        && !account.manual_proxy_disabled
+        && (proxy_reason_is_clearable
+            || (account.proxy_disabled_reason.is_none() && (had_forbidden || had_validation)));
+
+    if let Some(q) = account.quota.as_mut() {
+        q.is_forbidden = false;
+        q.forbidden_reason = None;
+    }
+    account.validation_blocked = false;
+    account.validation_blocked_until = None;
+    account.validation_blocked_reason = None;
+    account.validation_url = None;
+    if had_clearable_proxy_lock {
+        account.proxy_disabled = false;
+        account.proxy_disabled_at = None;
+        account.proxy_disabled_reason = None;
+    }
 }
 
 /// Update account quota
 pub fn update_account_quota(account_id: &str, quota: QuotaData) -> Result<(), String> {
     let _account_write = lock_account_file_updates()?;
     let mut account = load_account(account_id)?;
+    let mut quota = quota;
+    if let Some(previous) = account.quota.as_ref().filter(|q| q.is_forbidden) {
+        if !quota.is_forbidden {
+            quota.is_forbidden = true;
+            quota.forbidden_reason = previous.forbidden_reason.clone();
+        }
+    }
     account.update_quota(quota);
 
     // --- Quota protection logic start ---
@@ -2495,6 +2834,7 @@ pub fn update_account_quota(account_id: &str, quota: QuotaData) -> Result<(), St
 
                 // [Compatibility] Migrate from account-level to model-level protection if previously disabled for quota
                 if account.proxy_disabled
+                    && !account.manual_proxy_disabled
                     && account
                         .proxy_disabled_reason
                         .as_ref()
@@ -2549,6 +2889,7 @@ pub fn update_account_quota(account_id: &str, quota: QuotaData) -> Result<(), St
     {
         if let Ok(mut index) = load_account_index() {
             if let Some(summary) = index.accounts.iter_mut().find(|a| a.id == account_id) {
+                summary.proxy_disabled = account.proxy_disabled;
                 summary.protected_models = account.protected_models.clone();
                 let _ = save_account_index(&index);
             }
@@ -2574,6 +2915,7 @@ pub fn toggle_proxy_status(
 
     let mut account = load_account(account_id)?;
 
+    account.manual_proxy_disabled = !enable;
     account.proxy_disabled = !enable;
     account.proxy_disabled_reason = if !enable {
         reason.map(|s| s.to_string())
@@ -2609,6 +2951,10 @@ pub fn find_account_id_by_email(email: &str) -> Option<String> {
 }
 
 pub fn mark_account_forbidden(account_id: &str, reason: &str) -> Result<(), String> {
+    if crate::models::account::is_non_account_403_error(reason) {
+        crate::modules::logger::log_warn("Skipping non-account 403 lock");
+        return Ok(());
+    }
     let _lock = ACCOUNT_INDEX_LOCK
         .lock()
         .map_err(|e| format!("failed_to_acquire_lock: {}", e))?;
@@ -2632,9 +2978,11 @@ pub fn mark_account_forbidden(account_id: &str, reason: &str) -> Result<(), Stri
     }
 
     // 2. Disable proxy for this account
-    account.proxy_disabled = true;
-    account.proxy_disabled_reason = Some(format!("Forbidden (403): {}", reason));
-    account.proxy_disabled_at = Some(chrono::Utc::now().timestamp());
+    if !account.manual_proxy_disabled {
+        account.proxy_disabled = true;
+        account.proxy_disabled_reason = Some(format!("Forbidden (403): {}", reason));
+        account.proxy_disabled_at = Some(chrono::Utc::now().timestamp());
+    }
 
     save_account(&account)?;
 
@@ -2892,8 +3240,7 @@ pub async fn fetch_quota_with_retry(account: &mut Account) -> crate::error::AppR
 
                 match retry_result {
                     Ok((q, _)) => {
-                        clear_validation_blocked(account);
-                        return Ok(q);
+                        return Ok(finish_quota_refresh(account, q).await);
                     }
                     Err(e) => {
                         if is_validation_required_error(&e) {
@@ -2916,10 +3263,7 @@ pub async fn fetch_quota_with_retry(account: &mut Account) -> crate::error::AppR
 
     // fetch_quota already handles 403, with additional local fallback/validation handling.
     match result {
-        Ok((q, _)) => {
-            clear_validation_blocked(account);
-            Ok(q)
-        }
+        Ok((q, _)) => Ok(finish_quota_refresh(account, q).await),
         Err(e) => {
             if is_validation_required_error(&e) {
                 mark_validation_blocked(account, &e.to_string());
@@ -2945,24 +3289,11 @@ pub struct RefreshStats {
     pub details: Vec<String>,
 }
 
-/// Whether the batch quota refresh should skip an account because it is forbidden.
-///
-/// A 403 VALIDATION_REQUIRED marks the account both `validation_blocked` and
-/// `quota.is_forbidden`, and the block is only cleared by a successful refresh. Skipping
-/// every forbidden account would therefore lock it out for good. Once the validation
-/// block has expired (or carries no deadline) the account is probed again and the refresh
-/// result decides. Forbidden accounts without a validation block (plain 403) stay skipped.
-/// This only gates the batch refresh; it never re-enables a disabled or proxy-disabled account.
+/// Re-probe old 403s except during an active validation cooldown.
 fn should_skip_forbidden_in_batch_refresh(account: &Account, now: i64) -> bool {
-    let forbidden = account.quota.as_ref().is_some_and(|q| q.is_forbidden);
-    if !forbidden {
-        return false;
-    }
-    if account.validation_blocked {
-        let until = account.validation_blocked_until.unwrap_or(0);
-        return now < until;
-    }
-    true
+    account.quota.as_ref().is_some_and(|q| q.is_forbidden)
+        && account.validation_blocked
+        && now < account.validation_blocked_until.unwrap_or(0)
 }
 
 /// Core logic to batch refresh all account quotas (decoupled from Tauri status)
@@ -2985,26 +3316,7 @@ pub async fn refresh_all_quotas_logic() -> Result<RefreshStats, String> {
 
     let tasks: Vec<_> = accounts
         .into_iter()
-        .filter(|account| {
-            // [MOD] Now we allow refreshing disabled and proxy_disabled accounts
-            // to support forced re-sync from UI.
-            // Forbidden accounts are skipped, except once a validation block has
-            // expired: then the refresh itself decides whether they are usable again.
-            if should_skip_forbidden_in_batch_refresh(account, now) {
-                crate::modules::logger::log_info(&format!(
-                    "  - Skipping {} (Forbidden)",
-                    account.email
-                ));
-                return false;
-            }
-            if account.quota.as_ref().is_some_and(|q| q.is_forbidden) {
-                crate::modules::logger::log_info(&format!(
-                    "  - Retrying {} (Forbidden but validation block expired, re-probing)",
-                    account.email
-                ));
-            }
-            true
-        })
+        .filter(|account| !should_skip_forbidden_in_batch_refresh(account, now))
         .map(|mut account| {
             let email = account.email.clone();
             let account_id = account.id.clone();

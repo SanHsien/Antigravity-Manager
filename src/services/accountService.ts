@@ -1,5 +1,5 @@
 import i18n from '../i18n';
-import { Account, DeviceProfile, DeviceProfileVersion, QuotaData } from '../types/account';
+import { ActiveClientsStatus, Account, DeviceProfile, DeviceProfileVersion, QuotaData } from '../types/account';
 import { request as invoke } from '../utils/request';
 
 // 检查环境 (可选)
@@ -221,3 +221,10 @@ export async function updateAccountLabel(accountId: string, label: string): Prom
     return await invoke('update_account_label', { accountId, label });
 }
 
+
+let activeRequest: Promise<ActiveClientsStatus> | undefined;
+export function getActiveClientsStatus(): Promise<ActiveClientsStatus> {
+    // Dashboard loads the list and the recorded account concurrently.
+    return activeRequest ??= invoke<ActiveClientsStatus>('get_active_clients_status')
+        .finally(() => { activeRequest = undefined; });
+}

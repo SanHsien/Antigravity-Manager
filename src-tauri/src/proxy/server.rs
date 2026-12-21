@@ -710,6 +710,7 @@ impl AxumServer {
                 get(admin_list_accounts).post(admin_add_account),
             )
             .route("/accounts/current", get(admin_get_current_account))
+            .route("/accounts/active-clients", get(admin_active_clients))
             .route("/accounts/switch", post(admin_switch_account))
             .route("/accounts/refresh", post(admin_refresh_all_quotas))
             .route("/accounts/:accountId", delete(admin_delete_account))
@@ -1371,6 +1372,20 @@ async fn admin_export_accounts(
     })?;
 
     Ok(Json(response))
+}
+
+async fn admin_active_clients() -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    tokio::task::spawn_blocking(crate::modules::account::detect_active_clients_status)
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r)
+        .map(Json)
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse { error }),
+            )
+        })
 }
 
 async fn admin_get_current_account(

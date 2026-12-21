@@ -4,21 +4,25 @@ use rquest;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-// Quota API endpoints (fallback order: Daily → Sandbox → Prod).
-// 2026-12-19: the Sandbox host began answering 403 for normal accounts while Daily and Prod
-// answered 200, so Daily goes first (upstream v5.0.7 order) and a 403 only counts once every
-// endpoint has refused.
-const QUOTA_API_ENDPOINTS: [&str; 3] = [
+// Quota API endpoints (fallback order: Daily → Sandbox)
+//
+// [FIX Issue #3525] Daily 优先，与官方 Antigravity language_server 的出站端点一致。
+// Daily 为官方主力端点；Sandbox 为快速沙箱备用。
+//
+// 配额读数必须来自与推理相同的 host（`V1_INTERNAL_BASE_URL_FALLBACKS`）。
+// Prod (`cloudcode-pa.googleapis.com`) 已在 6a4806e 从推理端点中移除，但它对同一账号
+// 返回的 Gemini 配额与 Daily / Sandbox 不一致（耗尽账号报 100%，可用账号报 0%）。
+// `EndpointHealthTracker` 会把 Prod 当作健康主端点排在 Sandbox 之前，
+// 所以只要 Daily 失败一次，账号页的额度就会在两套数字之间跳变。
+const QUOTA_API_ENDPOINTS: [&str; 2] = [
     "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
     "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:fetchAvailableModels",
-    "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
 ];
 
-// Quota Summary API endpoints (weekly + 5h grouped quota, fallback order 同上)
-const QUOTA_SUMMARY_ENDPOINTS: [&str; 3] = [
+// Quota Summary API endpoints (weekly + 5h grouped quota, fallback order: Daily → Sandbox)
+const QUOTA_SUMMARY_ENDPOINTS: [&str; 2] = [
     "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
     "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary",
-    "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
 ];
 
 /// Critical retry threshold: considered near recovery when quota reaches 95%
@@ -334,21 +338,17 @@ pub async fn fetch_quota_with_cache(
                 if let Err(_) = response.error_for_status_ref() {
                     let status = response.status();
 
-                    // 只有所有端点都返回 403 才能判定账号不可用。
-                    //
-                    // 这里曾经有一段「剥离 project 后重试」的逻辑，现已删除：
-                    // 实测上游完全忽略 project 字段，剥离后仍是同一个 403，
-                    // 只会白白多打一次请求、拖慢判定。
-                    if status == rquest::StatusCode::FORBIDDEN && has_next {
-                        // One host refusing is not proof the account is unusable: the Sandbox host
-                        // alone returned 403 on 2026-12-19. Try the next endpoint first.
-                        crate::modules::logger::log_warn(&format!(
-                            "Quota API returned 403 at {}, trying next endpoint",
-                            ep_url
-                        ));
-                        continue;
-                    }
                     if status == rquest::StatusCode::FORBIDDEN {
+                        let text = response.text().await.map_err(AppError::from)?;
+                        if crate::models::account::is_non_account_403_error(&text) {
+                            last_non_403_error = Some(AppError::Unknown(format!(
+                                "Quota endpoint {ep_url} rejected request (HTTP 403)"
+                            )));
+                            continue;
+                        }
+                        if has_next {
+                            continue;
+                        }
                         return quota_after_final_403(last_non_403_error, subscription_tier)
                             .map(|q| (q, project_id));
                     }
@@ -1088,4 +1088,108 @@ mod endpoint_order_tests {
             assert!(list.len() > 1 && list.iter().skip(1).any(|u| u.contains("sandbox")));
         }
     }
+}
+
+const BAN_PROBE_ENDPOINTS: [&str; 2] = [
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+    "https://cloudcode-pa.googleapis.com/v1internal:generateContent",
+];
+const BAN_PROBE_MODEL: &str = "gemini-3.8-flash-medium";
+async fn create_chrome_client(account_id: Option<&str>) -> rquest::Client {
+    if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
+        pool.get_effective_client(account_id, 15).await
+    } else {
+        crate::utils::http::get_client()
+    }
+}
+fn healthy_probe_response(status: u16, body: &str) -> bool {
+    !crate::models::account::is_html_error_page(body)
+        && (200..300).contains(&status)
+        && body.contains("\"candidates\"")
+}
+
+#[test]
+fn only_inference_success_can_clear_403() {
+    assert!(healthy_probe_response(200, r#"{"candidates":[]}"#));
+    assert!(!healthy_probe_response(200, "<html>proxy</html>"));
+    assert!(!healthy_probe_response(200, "{}"));
+    assert!(!healthy_probe_response(403, "{}"));
+}
+
+pub async fn probe_account_ban(
+    access_token: &str,
+    project_id: Option<&str>,
+    account_id: Option<&str>,
+    fresh: &QuotaData,
+) -> bool {
+    let probe_model = fresh
+        .model_forwarding_rules
+        .get(BAN_PROBE_MODEL)
+        .map(String::as_str)
+        .unwrap_or(BAN_PROBE_MODEL);
+    // 对齐常规代理请求的 Chrome TLS/JA3 指纹，降低后台探针与正常流量之间的特征差异（#4201）
+    let client = create_chrome_client(account_id).await;
+    // 使用官方 wrap_request 生成 100% 完整的 Antigravity 正式出站报文（含 sessionId,
+    // systemInstruction, generationConfig.thinkingConfig, 官方 requestId 与 userAgent），
+    // 彻底解决报文结构不完整被 Google WAF 判定为异常流量导致 429 RESOURCE_EXHAUSTED 的缺陷。
+    let session_id = format!(
+        "ban_probe_{}_{}",
+        chrono::Utc::now().timestamp_millis(),
+        &uuid::Uuid::new_v4().to_string()[..8]
+    );
+
+    let base_request = json!({
+        "model": probe_model,
+        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+        "systemInstruction": {
+            "role": "user",
+            "parts": [{ "text": "You are Antigravity, a helpful assistant." }]
+        },
+        "generationConfig": {
+            "maxOutputTokens": 32000,
+            "thinkingConfig": {
+                "includeThoughts": true,
+                "thinkingLevel": "LOW"
+            }
+        },
+        "session_id": session_id
+    });
+
+    let payload = crate::proxy::mappers::gemini::wrapper::wrap_request(
+        &base_request,
+        project_id.unwrap_or(""),
+        probe_model,
+        account_id,
+        Some(&session_id),
+        None,
+    );
+
+    for ep_url in BAN_PROBE_ENDPOINTS {
+        let response = client
+            .post(ep_url)
+            .timeout(std::time::Duration::from_secs(15))
+            .bearer_auth(access_token)
+            .header(
+                rquest::header::USER_AGENT,
+                crate::constants::NATIVE_OAUTH_USER_AGENT.as_str(),
+            )
+            // 显式声明 Connection: close，禁止复用 Google 403 封号后被切断的 TCP 连接，
+            // 彻底根除短时连续探测时的 UNEXPECTED_EOF / 假 Unknown 异常
+            .header(rquest::header::CONNECTION, "close")
+            .json(&payload)
+            .send()
+            .await;
+
+        if let Ok(response) = response {
+            let status = response.status().as_u16();
+            let text = response.text().await.unwrap_or_default();
+            if healthy_probe_response(status, &text) {
+                return true;
+            }
+            if status == 403 && !crate::models::account::is_non_account_403_error(&text) {
+                return false;
+            }
+        }
+    }
+    false
 }

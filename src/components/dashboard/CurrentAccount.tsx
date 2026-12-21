@@ -1,3 +1,4 @@
+import type { ClientTarget } from '../../utils/dashboardGreeting';
 import { CheckCircle, Mail, Diamond, Gem, Circle, Tag, Lock, Clock } from 'lucide-react';
 import { Account, getAccountTier } from '../../types/account';
 import { formatTimeRemaining } from '../../utils/format';
@@ -5,19 +6,32 @@ import { findQuotaModel, getModelProtectionKey, getModelDisplayName, findImageQu
 
 interface CurrentAccountProps {
     account: Account | null;
+    selectedClient: ClientTarget;
+    onClientChange: (client: ClientTarget) => void;
     onSwitch?: () => void;
 }
 
 import { useTranslation } from 'react-i18next';
 
-function CurrentAccount({ account, onSwitch }: CurrentAccountProps) {
+function CurrentAccount({ account, onSwitch, selectedClient, onClientChange }: CurrentAccountProps) {
     const { t } = useTranslation();
+    const clientTabs = (
+        <span className="inline-flex gap-1 rounded-full bg-base-200 p-1">
+            {(['classic', 'ide', 'agy'] as const).map((client) => (
+                <button key={client} type="button" aria-pressed={client === selectedClient}
+                    className={`rounded-full px-2 py-1 text-xs ${client === selectedClient ? 'bg-base-100 shadow-sm' : ''}`}
+                    onClick={() => onClientChange(client)}>
+                    {{ classic: 'Classic', ide: 'IDE', agy: 'CLI' }[client]}
+                </button>
+            ))}
+        </span>
+    );
     if (!account) {
         return (
             <div className="bg-white dark:bg-base-100 rounded-xl p-4 shadow-xs border border-gray-100 dark:border-base-200">
                 <h2 className="text-base font-semibold text-gray-900 dark:text-base-content mb-2 flex items-center gap-2">
                     <CheckCircle className="w-4 h-4 text-green-500" />
-                    {t('dashboard.current_account')}
+                    {t('dashboard.current_account')} {clientTabs}
                 </h2>
                 <div className="text-center py-4 text-gray-400 dark:text-gray-500 text-sm">
                     {t('dashboard.no_active_account')}
@@ -43,7 +57,7 @@ function CurrentAccount({ account, onSwitch }: CurrentAccountProps) {
         <div className="bg-white dark:bg-base-100 rounded-xl p-4 shadow-xs border border-gray-100 dark:border-base-200 h-full flex flex-col">
             <h2 className="text-base font-semibold text-gray-900 dark:text-base-content mb-3 flex items-center gap-2">
                 <CheckCircle className="w-4 h-4 text-green-500" />
-                {t('dashboard.current_account')}
+                {t('dashboard.current_account')} {clientTabs}
             </h2>
 
             <div className="space-y-4 flex-1">

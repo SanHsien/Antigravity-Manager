@@ -64,19 +64,13 @@ pub fn sanitize_error_for_log(error_text: &str) -> String {
     }
 }
 
-// Cloud Code v1internal endpoints (fallback order: Sandbox → Daily → Prod)
-// 优先使用 Sandbox/Daily 环境以避免 Prod环境的 429 错误 (Ref: Issue #1176)
-const V1_INTERNAL_BASE_URL_PROD: &str = "https://cloudcode-pa.googleapis.com/v1internal";
 const V1_INTERNAL_BASE_URL_DAILY: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
 const V1_INTERNAL_BASE_URL_SANDBOX: &str =
     "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal";
 
-const V1_INTERNAL_BASE_URL_FALLBACKS: [&str; 3] = [
-    // 2026-12-19/21: Sandbox began rejecting normal accounts with an HTML "ÜberProxy: Error 403"
-    // page while Daily served them, so Daily goes first (upstream v5.0.7 order).
-    V1_INTERNAL_BASE_URL_DAILY,   // 优先级 1: Daily
-    V1_INTERNAL_BASE_URL_SANDBOX, // 优先级 2: Sandbox (备用)
-    V1_INTERNAL_BASE_URL_PROD,    // 优先级 3: Prod (仅作为兜底)
+pub const V1_INTERNAL_BASE_URL_FALLBACKS: [&str; 2] = [
+    V1_INTERNAL_BASE_URL_DAILY, // 优先级 1: Daily (官方 IDE 原生主力端点，毫秒级响应，稳定支持长流式与思维链)
+    V1_INTERNAL_BASE_URL_SANDBOX, // 优先级 2: Sandbox (沙箱备用，极速响应，实测完美承载 100k+ 上下文，无缝容灾)
 ];
 
 pub struct UpstreamClient {
@@ -313,7 +307,8 @@ impl UpstreamClient {
     /// so the next endpoint should be tried (2026-12-21 Sandbox incident).
     fn is_host_level_forbidden(body: &[u8]) -> bool {
         let text = String::from_utf8_lossy(body);
-        text.contains("berProxy") && text.contains("Error 403")
+        crate::models::account::is_html_error_page(&text)
+            || crate::models::account::is_non_account_endpoint_forbidden(&text)
     }
 
     /// Region-restricted 400 from one endpoint while another may still serve the
@@ -577,9 +572,9 @@ impl UpstreamClient {
                             });
                         }
 
-                        if has_next && status == StatusCode::FORBIDDEN {
+                        if status == StatusCode::FORBIDDEN {
                             let resp_headers = resp.headers().clone();
-                            let body = resp.bytes().await.unwrap_or_default();
+                            let body = resp.bytes().await.map_err(|e| e.to_string())?;
                             if Self::is_host_level_forbidden(&body) {
                                 let err_msg = format!(
                                     "Upstream {} returned {} (host-level front-end rejection)",

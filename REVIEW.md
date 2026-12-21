@@ -1,5 +1,16 @@
 # 證據式覆核報告 (Review)
 
+## 2026-12-21 作用中帳號與 403 恢復（本機待提交）
+
+比對 upstream/main `0d7ccaf6`，限本次選移，未調高上游分診水位。
+
+- **作用中帳號**　選移 `0ffd1f94`、`e933f63d`、`e74b8769`、`c35d187d`。Classic 2.x 依系統憑證比對 refresh token，Windows 先讀 `gemini:antigravity-unified`，缺少時讀舊目標。舊 Classic 與 IDE 讀各自的 SQLite，CLI 讀專用檔。Classic 找不到對應帳號時用 `current_account_id`。清單、儀表板、問候語共用解析，保留 `dashboard.hello_named`。未帶 ACP、auto_switch 或自動切換帳號。
+- **恢復**　取代先前 P4 永久略過一般 forbidden 的行為。依 `a079bdf9`、`b71d046a`、`e454cd80`、`82a5507e` 選移帳號鎖分類、手動停用保護及探測成功條件。批次重試舊標記，仍在驗證冷卻的 forbidden 帳號除外。配額 200 不足以解鎖。只對有鎖的帳號在配額成功後發送上游短推理請求，須收到非 HTML 的 2xx 且含 `"candidates"`，並確認鎖未變更。保留手動停用、其他停用原因、模型級限制。fork 沒有上游完整模型目錄，採 `4067e1bf` 的探測模型及配額回傳的替代映射。探測會使用模型額度。
+- **端點**　依 `6a4806ec`、`508c86a6`、`1420d573`，代理、模型配額及摘要僅 Daily → Sandbox。移植 HTML、ÜberProxy 與地區錯誤辨識，最後一站也不可寫成帳號封鎖。保留 `b4803fbd` 的一般配額 403 跨端點續試及混合失敗保護，因本機曾有單站拒絕正常帳號。保留 `525c4de7` 的傳輸層續試位置以配合 fork 的代理實作，改用上游分類。專案查詢與解鎖探測各有獨立端點。
+- **驗證範圍**　前端建置與 dashboardGreeting 斷言通過，未直接讀取使用者登入憑證或操作真實帳號。Windows 一鍵門禁的前端、工具、連結及翻譯檢查通過，strict 巡檢因 v5.0.8 的 198 筆提交、8 筆 PR、7 筆 issue 待分診而回傳 1。
+- **Rust**　`cargo fmt -- --check`、`cargo clippy --all-targets --all-features` 通過（有警告）。`cargo test --locked --lib -- --test-threads=1` 共 1,060 通過、2 失敗、0 忽略。僅 `proxy::signature_cache::tests::test_clear_all_caches` 與 `proxy::tests::security_integration_tests::integration_tests::test_scenario_performance_impact` 失敗，分別單跑也失敗。
+
+
 ## 00. 2026-10-26 Antigravity-Manager 上游 commit 分診（v4.9.8 之後 -> v5.0.0，`0067fe04`）
 
 - 範圍：`git log 9f8e4f24d61b33fa80b8078d104c942752a5fa0b..upstream/main --no-merges`，共 67 筆（最新 `fd6fab80`）。

@@ -1199,3 +1199,61 @@ mod tests {
         assert_eq!(effective, None);
     }
 }
+
+pub fn read_antigravity_cli_credentials() -> Vec<crate::modules::migration::ImportedOAuthState> {
+    let mut states = Vec::new();
+    let Some(home) = dirs::home_dir() else {
+        return states;
+    };
+
+    let cli_dir = home.join(".gemini").join("antigravity-cli");
+    let candidate_files = [
+        cli_dir.join("antigravity-oauth-token"),
+        cli_dir.join("antigravity-oauth-token.antigravity.bak"),
+        cli_dir.join("antigravity-oauth-token.bak"),
+        home.join(".gemini").join("jetski-standalone-oauth-token"),
+    ];
+
+    let mut seen_tokens = std::collections::HashSet::new();
+    for path in &candidate_files {
+        if path.exists() {
+            if let Ok(content) = fs::read_to_string(path) {
+                if let Ok(state) = parse_keyring_payload(&content) {
+                    if !state.refresh_token.is_empty()
+                        && seen_tokens.insert(state.refresh_token.clone())
+                    {
+                        tracing::debug!(
+                            "[CLI-Scan] Discovered Antigravity CLI OAuth state in {:?}",
+                            path
+                        );
+                        states.push(state);
+                    }
+                }
+            }
+        }
+    }
+
+    states
+}
+
+pub fn read_from_system_keyring_only(
+) -> Result<crate::modules::migration::ImportedOAuthState, String> {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = unified::read("gemini:antigravity-unified")? {
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
+            if let Some(encoded) = raw.trim().strip_prefix("go-keyring-base64:") {
+                let bytes = STANDARD.decode(encoded.trim()).map_err(|e| e.to_string())?;
+                return parse_keyring_payload(
+                    std::str::from_utf8(&bytes).map_err(|e| e.to_string())?,
+                );
+            }
+            return parse_keyring_payload(&raw);
+        }
+        unified::read("gemini:antigravity")?
+            .ok_or_else(|| "No desktop credentials".to_string())
+            .and_then(|raw| parse_keyring_payload(&raw))
+    }
+    #[cfg(not(windows))]
+    read_from_system_keyring()
+}

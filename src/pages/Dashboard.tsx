@@ -1,3 +1,4 @@
+import { type ClientTarget, resolveActiveClientAccount } from '../utils/dashboardGreeting';
 import { save } from '@tauri-apps/plugin-dialog';
 import {
     AlertTriangle,
@@ -30,7 +31,8 @@ function Dashboard() {
     const navigate = useNavigate();
     const {
         accounts,
-        currentAccount,
+        currentAccount: recordedAccount,
+        activeClients,
         fetchAccounts,
         fetchCurrentAccount,
         switchAccount,
@@ -38,6 +40,8 @@ function Dashboard() {
         refreshQuota,
         loading
     } = useAccountStore();
+    const [selectedClient, setSelectedClient] = useState<ClientTarget>('classic');
+    const currentAccount = resolveActiveClientAccount(selectedClient, accounts, activeClients, recordedAccount);
 
     useEffect(() => {
         fetchAccounts();
@@ -576,6 +580,8 @@ function Dashboard() {
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <CurrentAccount
                         account={currentAccount}
+                        selectedClient={selectedClient}
+                        onClientChange={setSelectedClient}
                         onSwitch={() => navigate('/accounts')}
                     />
                     <BestAccounts

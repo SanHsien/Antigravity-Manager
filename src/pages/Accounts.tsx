@@ -1,5 +1,4 @@
-
-
+import { resolveActiveClientAccount } from "../utils/dashboardGreeting";
 import {
   Calendar,
   Clock,
@@ -42,7 +41,8 @@ function Accounts() {
   const { t } = useTranslation();
   const {
     accounts,
-    currentAccount,
+    currentAccount: recordedAccount,
+    activeClients,
     fetchAccounts,
     addAccount,
     deleteAccount,
@@ -56,6 +56,7 @@ function Accounts() {
     warmUpAccount,
     updateAccountLabel,
   } = useAccountStore();
+  const currentAccount = resolveActiveClientAccount('classic', accounts, activeClients, recordedAccount);
   const { config, showAllQuotas, toggleShowAllQuotas } = useConfigStore();
 
   const [searchQuery, setSearchQuery] = useState('');
