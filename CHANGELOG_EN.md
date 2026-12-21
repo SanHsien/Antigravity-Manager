@@ -3,6 +3,12 @@
 > Complete version history for Antigravity Tools. Return to project home at [README_EN.md](README_EN.md).
 
 *   **Version History**:
+    *   **v5.0.1-rc.3 (2026-12-21, test build)**:
+        -   **[Warmup 403 fix]** Warmup and proxied requests try the Daily host first; Google's HTML "ÜberProxy: Error 403" page now moves on to the next host instead of marking free accounts forbidden. A real API 403 is still reported.
+        -   **[Update check]** The manual update check reads this fork's releases, not upstream's.
+        -   **[About]** Author, GitHub and sponsor links point at this fork (Ko-fi, ECPay), crediting upstream; upstream's WeChat, Telegram and payment QR images are removed (the image removal landed in `525c4de7`).
+        -   **[Dashboard]** The greeting shows the current account name (it always said "User" in non-Simplified locales).
+
     *   **v5.0.1-rc.2 (2026-12-19, test build)**:
         -   **[Quota 403 fix]** A 403 from Google's Sandbox host alone no longer marks an account as forbidden: quota lookups ask the Daily host first and mark an account only when every host refuses (the rc.1 problem).
         -   Otherwise the same as v5.0.1-rc.1.
