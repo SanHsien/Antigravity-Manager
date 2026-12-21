@@ -106,6 +106,7 @@
             },
     "dashboard":  {
                       "hello":  "你好, 使用者 👋",
+                      "hello_named":  "你好，{{name}} 👋",
                       "refresh_quota":  "重新整理配額",
                       "refreshing":  "重新整理中...",
                       "total_accounts":  "總帳號數",
@@ -614,7 +615,7 @@
                                    "update_check_failed":  "檢查更新失敗",
                                    "support_btn":  "贊助作者",
                                    "support_title":  "贊助支持",
-                                   "support_desc":  "如果您覺得本工具對您有幫助，歡迎掃碼請作者喝杯咖啡！您的支持是我持續維護項目的最大動力。",
+                                   "support_desc":  "如果這個 fork 對您有幫助，歡迎透過下方連結贊助維護者。",
                                    "support_alipay":  "Alipay",
                                    "support_wechat":  "Weixin Pay",
                                    "support_buymeacoffee":  "Buy Me a Coffee",

@@ -106,6 +106,7 @@
             },
     "dashboard":  {
                       "hello":  "Hello, User 👋",
+                      "hello_named":  "Hello, {{name}} 👋",
                       "refresh_quota":  "Refresh Quota",
                       "refreshing":  "Refreshing...",
                       "total_accounts":  "Total Accounts",
@@ -650,7 +651,7 @@
                                    "update_check_failed":  "Update check failed",
                                    "support_btn":  "Support Author",
                                    "support_title":  "Donation \u0026 Support",
-                                   "support_desc":  "If you find this project helpful, feel free to buy me a coffee! Your support is the biggest motivation for me to maintain this project.",
+                                   "support_desc":  "If this fork helps you, you can support its maintainer through the links below.",
                                    "support_alipay":  "Alipay",
                                    "support_wechat":  "WeChat Pay",
                                    "support_buymeacoffee":  "Buy Me a Coffee",
