@@ -3,33 +3,12 @@
 > Complete version history for Antigravity Tools. Return to project home at [README_EN.md](README_EN.md).
 
 *   **Version History**:
-    *   **v5.0.1-rc.5 (2026-12-22, test build)**:
-        -   **[Account unlock]** Ports upstream's ban probe: the probe model is chosen from upstream's background candidates that the account actually has (currently `gemini-3.5-flash-lite`) instead of `gemini-3.8-flash-medium`, which no account had; accounts wrongly marked forbidden / proxy-disabled in rc.1-rc.3 unlock after a successful refresh. Probe results are logged to app.log (`[Probe] ... outcome=...`).
-
-    *   **v5.0.1-rc.4 (2026-12-21, test build)**:
-        -   **[Current account]** Ports upstream's per-client active-account detection: "current" and the dashboard greeting follow the account actually signed in to Antigravity (on Windows, the `gemini:antigravity-unified` credential), falling back to this tool's last switch.
-        -   **[Account recovery]** Ports upstream's account-lock classification and recovery probing: accounts wrongly marked forbidden / proxy-disabled are re-probed and unlocked on success; manually disabled accounts are left alone. Probing uses a little model quota.
-        -   **[Endpoints]** Uses upstream's Daily -> Sandbox order and HTML / region error recognition, replacing the fork's own rc.2 / rc.3 versions.
-
-    *   **v5.0.1-rc.3 (2026-12-21, test build)**:
-        -   **[Warmup 403 fix]** Warmup and proxied requests try the Daily host first; Google's HTML "ÜberProxy: Error 403" page now moves on to the next host instead of marking free accounts forbidden. A real API 403 is still reported.
-        -   **[Update check]** The manual update check reads this fork's releases, not upstream's.
-        -   **[About]** Author, GitHub and sponsor links point at this fork (Ko-fi, ECPay), crediting upstream; upstream's WeChat, Telegram and payment QR images are removed (the image removal landed in `525c4de7`).
-        -   **[Dashboard]** The greeting shows the current account name (it always said "User" in non-Simplified locales).
-
-    *   **v5.0.1-rc.2 (2026-12-19, test build)**:
-        -   **[Quota 403 fix]** A 403 from Google's Sandbox host alone no longer marks an account as forbidden: quota lookups ask the Daily host first and mark an account only when every host refuses (the rc.1 problem).
-        -   Otherwise the same as v5.0.1-rc.1.
-
-    *   **v5.0.1-rc.1 (2026-12-19, test build)**:
-        -   **[Windows account switch]** Antigravity 2.40+ keeps its login in `gemini:antigravity-unified`; switching now writes and reads back that credential, older Antigravity unaffected (ports upstream #4315, #4285).
-        -   **[agy credentials]** Windows agy uses its own credential file instead of rewriting the shared login files (#4251).
-        -   **[Proxy fixes]** Gemini dynamic thinking budget -1 handling (#4014); at most 512 cached tool calls per WebSocket connection (#4089).
-        -   **[Accessibility]** Account view buttons and the page-size selector are labelled for screen readers (#4182, #4183).
-        -   **[Updater signing]** Uses this fork's own updater key; v5.0.0 users must install this version manually once.
-        -   Also includes every fix in the v5.0.1 draft below.
-
-    *   **v5.0.1 (release notes draft; not yet published)**:
+    *   **v5.0.1 (2026-12-22)**:
+        -   **[Account switching on Antigravity 2.40+]** Switching writes and reads back `gemini:antigravity-unified`; "current" and the dashboard greeting follow the account actually signed in to Antigravity (upstream's per-client detection).
+        -   **[Wrongly locked accounts]** Ports upstream's lock classification, recovery and ban probe; the probe only uses models the account has, a Sandbox HTML 403 no longer marks an account forbidden, and wrongly locked accounts unlock on refresh.
+        -   **[This fork]** Update check, About page and sponsor links point at this fork; the fork's own updater signing key (v5.0.0 users install once by hand).
+        -   **[Other ports]** agy credential file (#4251), dynamic thinking budget -1 (#4014), WebSocket tool-call cache cap (#4089), accessibility labels (#4182, #4183).
+        -   Tested on v5.0.1-rc.1 to rc.5; the full list of fixes follows.
         -   **[Proxy hardening]** While authentication is off (the default), the proxy no longer accepts browser requests from other web sites: a request with an `Origin` header that is not loopback or the desktop app itself gets `403`, and the `GET /v1/responses` WebSocket upgrade is checked the same way; CORS changed from any origin to those origins only. Command-line clients that send no `Origin` (Claude Code, Codex, curl) are unaffected, and nothing changes while authentication is on. To call the proxy from a page on another origin, turn on API key authentication or list the origin in `ABV_ALLOWED_ORIGINS`. Large requests also use less memory: the monitor reads only the `model` field instead of parsing the whole body; the Claude endpoint no longer copies the body twice; the WebSocket message limit now equals `ABV_MAX_BODY_SIZE`; and the total size of large bodies handled at once is capped (`ABV_MAX_INFLIGHT_BODY_BYTES`, default: the per-request limit), queueing beyond that and answering `503` after 60 seconds (REVIEW section 40).
         -   **[429 retries and account recovery]** Use the larger delay from `Retry-After` and the response body, including `resets in` and multiple details entries. Expired validation blocks can refresh quotas again; manually disabled accounts stay disabled (`49204cba`, `c6d53b62`; REVIEW 00.2 P1/P4).
         -   **[Hard-quota retries]** Once every account in the pool has answered "quota exhausted", the second round now backs off linearly instead of retrying every 50 ms (ports the `attempt < pool_size` guard from upstream `4e00a667`; REVIEW section 29, 4-b).
@@ -57,6 +36,32 @@
             -   **Fixes**: the admin API `GET /api/system/http-api/settings` returned a hard-coded `{"enabled":true,"port":8045}`; it now returns the saved settings. `POST` accepts both the settings page's `{"settings":{...}}` and flat fields, and a wrongly shaped body is a 4xx instead of being saved as defaults. `POST /accounts/:id/bind-device` was registered with axum 0.8's `{id}` syntax, which axum 0.7 (used here) treats as a literal string; changed to `:id`.
             -   **Docs**: new [`docs/LOCAL_ACCOUNT_API.md`](docs/LOCAL_ACCOUNT_API.md) (request format, `202`/`409` semantics, how a switch is applied to the Desktop app).
             -   **Tests**: added `modules::http_api::tests::task_` and `proxy::server::http_api_settings_tests::task_`, with matching CI steps.
+
+    *   **v5.0.1-rc.5 (2026-12-22, test build)**:
+        -   **[Account unlock]** Ports upstream's ban probe: the probe model is chosen from upstream's background candidates that the account actually has (currently `gemini-3.5-flash-lite`) instead of `gemini-3.8-flash-medium`, which no account had; accounts wrongly marked forbidden / proxy-disabled in rc.1-rc.3 unlock after a successful refresh. Probe results are logged to app.log (`[Probe] ... outcome=...`).
+
+    *   **v5.0.1-rc.4 (2026-12-21, test build)**:
+        -   **[Current account]** Ports upstream's per-client active-account detection: "current" and the dashboard greeting follow the account actually signed in to Antigravity (on Windows, the `gemini:antigravity-unified` credential), falling back to this tool's last switch.
+        -   **[Account recovery]** Ports upstream's account-lock classification and recovery probing: accounts wrongly marked forbidden / proxy-disabled are re-probed and unlocked on success; manually disabled accounts are left alone. Probing uses a little model quota.
+        -   **[Endpoints]** Uses upstream's Daily -> Sandbox order and HTML / region error recognition, replacing the fork's own rc.2 / rc.3 versions.
+
+    *   **v5.0.1-rc.3 (2026-12-21, test build)**:
+        -   **[Warmup 403 fix]** Warmup and proxied requests try the Daily host first; Google's HTML "ÜberProxy: Error 403" page now moves on to the next host instead of marking free accounts forbidden. A real API 403 is still reported.
+        -   **[Update check]** The manual update check reads this fork's releases, not upstream's.
+        -   **[About]** Author, GitHub and sponsor links point at this fork (Ko-fi, ECPay), crediting upstream; upstream's WeChat, Telegram and payment QR images are removed (the image removal landed in `525c4de7`).
+        -   **[Dashboard]** The greeting shows the current account name (it always said "User" in non-Simplified locales).
+
+    *   **v5.0.1-rc.2 (2026-12-19, test build)**:
+        -   **[Quota 403 fix]** A 403 from Google's Sandbox host alone no longer marks an account as forbidden: quota lookups ask the Daily host first and mark an account only when every host refuses (the rc.1 problem).
+        -   Otherwise the same as v5.0.1-rc.1.
+
+    *   **v5.0.1-rc.1 (2026-12-19, test build)**:
+        -   **[Windows account switch]** Antigravity 2.40+ keeps its login in `gemini:antigravity-unified`; switching now writes and reads back that credential, older Antigravity unaffected (ports upstream #4315, #4285).
+        -   **[agy credentials]** Windows agy uses its own credential file instead of rewriting the shared login files (#4251).
+        -   **[Proxy fixes]** Gemini dynamic thinking budget -1 handling (#4014); at most 512 cached tool calls per WebSocket connection (#4089).
+        -   **[Accessibility]** Account view buttons and the page-size selector are labelled for screen readers (#4182, #4183).
+        -   **[Updater signing]** Uses this fork's own updater key; v5.0.0 users must install this version manually once.
+        -   Also includes every fix in the v5.0.1 draft below.
 
     *   **v5.0.0 (2026-10-16)**:
         -   **[Refactoring & Sanitization] Remove Chinese Relay Services & Streamline to Pure Windows**:
