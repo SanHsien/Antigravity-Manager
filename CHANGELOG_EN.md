@@ -3,6 +3,9 @@
 > Complete version history for Antigravity Tools. Return to project home at [README_EN.md](README_EN.md).
 
 *   **Version History**:
+    *   **v5.0.1-rc.5 (2026-12-22, test build)**:
+        -   **[Account unlock]** Ports upstream's ban probe: the probe model is chosen from upstream's background candidates that the account actually has (currently `gemini-3.5-flash-lite`) instead of `gemini-3.8-flash-medium`, which no account had; accounts wrongly marked forbidden / proxy-disabled in rc.1-rc.3 unlock after a successful refresh. Probe results are logged to app.log (`[Probe] ... outcome=...`).
+
     *   **v5.0.1-rc.4 (2026-12-21, test build)**:
         -   **[Current account]** Ports upstream's per-client active-account detection: "current" and the dashboard greeting follow the account actually signed in to Antigravity (on Windows, the `gemini:antigravity-unified` credential), falling back to this tool's last switch.
         -   **[Account recovery]** Ports upstream's account-lock classification and recovery probing: accounts wrongly marked forbidden / proxy-disabled are re-probed and unlocked on success; manually disabled accounts are left alone. Probing uses a little model quota.
