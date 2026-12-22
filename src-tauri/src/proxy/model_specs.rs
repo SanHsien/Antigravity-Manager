@@ -340,6 +340,57 @@ pub fn resolve_gemini_3x_flash_tiered(model: &str) -> Option<String> {
     None
 }
 
+/// 从 Claude 模型 ID 或名称中提取 (major, minor) 版本元组。
+/// 自动跳过 8 位日期快照 (如 20251001, 20241022) 与非版本标识。
+pub fn parse_claude_version_tuple(model: &str) -> Option<(u32, u32)> {
+    let lower = model.to_lowercase();
+    let pos = lower.find("claude")?;
+    let rest = &lower[pos..];
+    let tokens: Vec<&str> = rest
+        .split(|c: char| c == '-' || c == '_' || c == '.')
+        .collect();
+    let mut detected: Option<(u32, u32)> = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+        if token.len() == 8 && (token.starts_with("202") || token.starts_with("201")) {
+            i += 1;
+            continue;
+        }
+        if let Ok(major) = token.parse::<u32>() {
+            if major >= 1000 {
+                i += 1;
+                continue;
+            }
+            let mut minor = 0;
+            if i + 1 < tokens.len() {
+                let next_tok = tokens[i + 1];
+                if !(next_tok.len() == 8
+                    && (next_tok.starts_with("202") || next_tok.starts_with("201")))
+                {
+                    if let Ok(m) = next_tok.parse::<u32>() {
+                        if m < 1000 {
+                            minor = m;
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            let v = (major, minor);
+            detected = Some(detected.map_or(v, |cur| cur.max(v)));
+        } else if let Some(v) = crate::proxy::common::model_mapping::parse_version_tuple(token) {
+            detected = Some(detected.map_or(v, |cur| cur.max(v)));
+        }
+        i += 1;
+    }
+    if detected.is_none() {
+        if let Some(ver) = crate::proxy::common::model_mapping::parse_version_tuple(rest) {
+            detected = Some(ver);
+        }
+    }
+    detected
+}
+
 /// 依据系统 Thinking Budget 配置以及当前模型与请求参数，在协议归一化后统一解析应当发送到上游的思考预算。
 /// 返回：
 /// 归一化客户端上送的思考等级字段（包括 max, xhigh, high, medium, low, min, extra-low 等）
@@ -903,5 +954,30 @@ mod tests {
             None
         );
         assert_eq!(resolve_gemini_3x_flash_tiered("gemini-3.9-pro"), None);
+    }
+
+    #[test]
+    fn test_parse_claude_version_tuple() {
+        assert_eq!(parse_claude_version_tuple("claude-fable-5"), Some((5, 0)));
+        assert_eq!(parse_claude_version_tuple("claude-fable-5-1"), Some((5, 1)));
+        assert_eq!(parse_claude_version_tuple("claude-opus-5-5"), Some((5, 5)));
+        assert_eq!(
+            parse_claude_version_tuple("claude-opus-5-5-high"),
+            Some((5, 5))
+        );
+        assert_eq!(
+            parse_claude_version_tuple("claude-haiku-4-5-20251001"),
+            Some((4, 5))
+        );
+        assert_eq!(
+            parse_claude_version_tuple("claude-opus-4-6-thinking"),
+            Some((4, 6))
+        );
+        assert_eq!(parse_claude_version_tuple("claude-opus-4-7"), Some((4, 7)));
+        assert_eq!(
+            parse_claude_version_tuple("claude-3-5-sonnet-20241022"),
+            Some((3, 5))
+        );
+        assert_eq!(parse_claude_version_tuple("gemini-3.8-flash"), None);
     }
 }

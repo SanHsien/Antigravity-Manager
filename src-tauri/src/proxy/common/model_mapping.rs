@@ -432,6 +432,212 @@ pub fn normalize_to_standard_id(model_name: &str) -> Option<String> {
     None
 }
 
+/// 解析形如 "4.6", "4-6", "3.10", "3-10", "3" 的 (major, minor) 版本元组。
+/// 严格过滤 8 位日期快照 (如 20241022, 20250219) 以及大于等于 1000 的年份/非语义版本数字。
+pub fn parse_version_tuple(s: &str) -> Option<(u32, u32)> {
+    let s = s.trim().trim_start_matches('v');
+    let mut parts = s.split(|c: char| c == '.' || c == '-' || c == '_');
+    let major_token = parts.next()?;
+    if major_token.len() == 8 && (major_token.starts_with("202") || major_token.starts_with("201"))
+    {
+        return None;
+    }
+    let major = major_token.parse::<u32>().ok()?;
+    if major >= 1000 {
+        return None;
+    }
+    let minor = if let Some(minor_token) = parts.next() {
+        if minor_token.len() == 8
+            && (minor_token.starts_with("202") || minor_token.starts_with("201"))
+        {
+            0
+        } else if let Ok(m) = minor_token.parse::<u32>() {
+            if m >= 1000 {
+                0
+            } else {
+                m
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    Some((major, minor))
+}
+
+/// 已下线模型族硬判定（移植自上游 `model_gate::is_retired_model_id`）：
+/// - Claude：全部 3.x 及 < 4.6（Fable / Mythos < 5.0）
+/// - Gemini：全部 2.x 及更低大版本，以及 `gemini-3.1-flash-lite`
+pub fn is_retired_model_id(model: &str) -> bool {
+    let raw = model.trim().to_lowercase();
+    let id = raw.strip_prefix("models/").unwrap_or(raw.as_str()).trim();
+
+    if id.contains("image") || id.starts_with("imagen") {
+        return false;
+    }
+
+    if let Some(rest) = id.strip_prefix("gemini-") {
+        if id == "gemini-3.1-flash-lite" {
+            return true;
+        }
+        if let Some((major, _minor)) = parse_version_tuple(rest) {
+            return major <= 2;
+        }
+        return false;
+    }
+
+    if id.contains("claude") {
+        if id.contains("fable") || id.contains("mythos") {
+            if let Some(version) = crate::proxy::model_specs::parse_claude_version_tuple(id) {
+                return version < (5, 0);
+            }
+            return false;
+        }
+        if let Some(version) = crate::proxy::model_specs::parse_claude_version_tuple(id) {
+            return version < (4, 6);
+        }
+        return id.contains("claude-3") || id.contains("claude-2");
+    }
+
+    false
+}
+
+const HELIUM_TIERS: &[&str] = &["low", "medium", "high", "xhigh"];
+
+fn is_helium_model(id: &str) -> bool {
+    id == "gemini-helium"
+        || matches!(
+            id.strip_prefix("gemini-helium-"),
+            Some(tier)
+                if HELIUM_TIERS.contains(&tier) || matches!(tier, "tiered-high" | "tiered-xhigh")
+        )
+}
+
+/// 核心基准线过滤器（移植自上游 `model_mapping::is_model_compliant_with_baseline`）。
+pub fn is_model_compliant_with_baseline(model: &str) -> bool {
+    let lower = model.to_lowercase();
+    let m = lower.trim();
+
+    if m.contains("-disabled")
+        || m.ends_with("_disabled")
+        || m.starts_with("chat_")
+        || m.starts_with("tab_")
+        || m.contains("internal")
+        || m.contains("-exp")
+        || m.ends_with("-agent")
+        || m == "gemini-3-flash"
+        || m == "gemini-flash-worker-agy"
+    {
+        return false;
+    }
+
+    if let Some(rest) = m.strip_prefix("gemini-") {
+        if let Some((major, _minor)) = parse_version_tuple(rest) {
+            if major < 3 {
+                return false;
+            }
+        }
+    }
+
+    if m.contains("argon")
+        || m.starts_with("gemini-pro-orchestrator")
+        || m == "gemini-3.5-flash-lite"
+        || m == "gemini-3.1-flash-image"
+        || m == "gemini-3-pro-image"
+    {
+        return true;
+    }
+
+    if m.contains("claude") {
+        if (m.starts_with("claude-sonnet-") || m.contains("-5-5")) && m.contains("thinking") {
+            return false;
+        }
+        if let Some(ver) = crate::proxy::model_specs::parse_claude_version_tuple(m) {
+            if m.contains("fable") || m.contains("mythos") {
+                return ver >= (5, 0);
+            }
+            return ver >= (4, 6);
+        }
+        return false;
+    }
+
+    if m.contains("gpt") || m.contains("o1") || m.contains("o3") {
+        return m == "gpt-oss-120b-medium" || m == "gpt-oss-120b";
+    }
+
+    if m.contains("image") {
+        return m == "gemini-3.1-flash-image" || m == "gemini-3-pro-image";
+    }
+
+    if m.contains("pro") {
+        if m.contains("1.5")
+            || m.contains("2.0")
+            || m.contains("2.5")
+            || m.contains("2-5")
+            || m == "gemini-3-pro"
+            || m.contains("preview")
+        {
+            return false;
+        }
+        if m.contains("3.1") {
+            return true;
+        }
+        if let Some(pos) = m.find("gemini-") {
+            let rest = &m[pos + 7..];
+            if let Some(pro_pos) = rest.find("-pro") {
+                if let Some(ver) = parse_version_tuple(&rest[..pro_pos]) {
+                    return ver >= (3, 1);
+                }
+            }
+        }
+        return false;
+    }
+
+    if m.contains("flash") {
+        if m.contains("2.5")
+            || m.contains("2-5")
+            || m.contains("3.5")
+            || m.contains("3-5")
+            || m.contains("3.6")
+            || m.contains("3-6")
+            || m.contains("3.7")
+            || m.contains("3-7")
+        {
+            return false;
+        }
+
+        if let Some(pos) = m.find("gemini-") {
+            let rest = &m[pos + 7..];
+            if let Some(flash_pos) = rest.find("-flash") {
+                let ver_str = &rest[..flash_pos];
+                if let Some(ver) = parse_version_tuple(ver_str) {
+                    return ver >= (3, 8);
+                }
+            }
+        }
+
+        if m.contains("3.8") || m.contains("3-8") || m.contains("3.9") || m.contains("3-9") {
+            return true;
+        }
+
+        return false;
+    }
+
+    if is_helium_model(m) {
+        return true;
+    }
+
+    if let Some(rest) = m.strip_prefix("gemini-") {
+        if let Some(ver) = parse_version_tuple(rest) {
+            return ver.0 >= 4;
+        }
+        return false;
+    }
+
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,5 +884,26 @@ mod tests {
             resolve_model_route("gemini-4.0-flash", &custom),
             "gemini-4.0-flash-tiered"
         );
+    }
+
+    #[test]
+    fn test_retired_and_baseline_compliance_for_background_selection() {
+        assert!(is_retired_model_id("gemini-2.5-flash"));
+        assert!(is_retired_model_id("gemini-2.5-pro"));
+        assert!(is_retired_model_id("gemini-3.1-flash-lite"));
+        assert!(is_retired_model_id("claude-3-5-sonnet-20241022"));
+        assert!(!is_retired_model_id("gemini-3.5-flash-lite"));
+        assert!(!is_retired_model_id("gemini-3.8-flash-tiered"));
+        assert!(!is_retired_model_id("gemini-4-hydrogen-low"));
+        assert!(!is_retired_model_id("gemini-helium-low"));
+        assert!(!is_retired_model_id("gemini-3.1-flash-image"));
+
+        assert!(is_model_compliant_with_baseline("gemini-3.5-flash-lite"));
+        assert!(is_model_compliant_with_baseline("gemini-3.8-flash-tiered"));
+        assert!(is_model_compliant_with_baseline("gemini-4-hydrogen-high"));
+        assert!(is_model_compliant_with_baseline("gemini-helium-low"));
+        assert!(!is_model_compliant_with_baseline("gemini-2.5-flash"));
+        assert!(!is_model_compliant_with_baseline("gemini-flash-worker-agy"));
+        assert!(!is_model_compliant_with_baseline("chat_20706"));
     }
 }

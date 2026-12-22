@@ -1,3 +1,4 @@
+use crate::models::AccountBanInfo;
 use crate::models::QuotaData;
 use crate::modules::config;
 use rquest;
@@ -32,44 +33,36 @@ const RETRY_DELAY_SECS: u64 = 30;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct QuotaResponse {
-    models: std::collections::HashMap<String, ModelInfo>,
+    models: std::collections::HashMap<String, crate::models::OfficialModelInfo>,
     #[serde(rename = "deprecatedModelIds")]
     deprecated_model_ids: Option<std::collections::HashMap<String, DeprecatedModelInfo>>,
+    #[serde(rename = "agentModelSorts", default)]
+    agent_model_sorts: Vec<AgentModelSort>,
+    #[serde(rename = "imageGenerationModelIds", default)]
+    image_generation_model_ids: Vec<String>,
+    #[serde(rename = "tieredModelIds", default)]
+    tiered_model_ids: Option<std::collections::HashMap<String, Vec<String>>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AgentModelSort {
+    #[allow(dead_code)]
+    #[serde(rename = "displayName")]
+    display_name: Option<String>,
+    #[serde(default)]
+    groups: Vec<AgentModelSortGroup>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AgentModelSortGroup {
+    #[serde(rename = "modelIds", default)]
+    model_ids: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct DeprecatedModelInfo {
     #[serde(rename = "newModelId")]
     new_model_id: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ModelInfo {
-    #[serde(rename = "quotaInfo")]
-    quota_info: Option<QuotaInfo>,
-    #[serde(rename = "displayName")]
-    display_name: Option<String>,
-    #[serde(rename = "supportsImages")]
-    supports_images: Option<bool>,
-    #[serde(rename = "supportsThinking")]
-    supports_thinking: Option<bool>,
-    #[serde(rename = "thinkingBudget")]
-    thinking_budget: Option<i32>,
-    recommended: Option<bool>,
-    #[serde(rename = "maxTokens")]
-    max_tokens: Option<i32>,
-    #[serde(rename = "maxOutputTokens")]
-    max_output_tokens: Option<i32>,
-    #[serde(rename = "supportedMimeTypes")]
-    supported_mime_types: Option<std::collections::HashMap<String, bool>>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct QuotaInfo {
-    #[serde(rename = "remainingFraction")]
-    remaining_fraction: Option<f64>,
-    #[serde(rename = "resetTime")]
-    reset_time: Option<String>,
 }
 
 // ---- retrieveUserQuotaSummary 响应反序列化结构 ----
@@ -268,6 +261,15 @@ async fn fetch_project_id(
     (None, None)
 }
 
+/// 解析账号的 project_id（控制面查询，仅用于给数据面封禁探针补齐 project 上下文）。
+pub async fn resolve_project_id(
+    access_token: &str,
+    email: &str,
+    account_id: Option<&str>,
+) -> Option<String> {
+    fetch_project_id(access_token, email, account_id).await.0
+}
+
 /// Unified entry point for fetching account quota
 pub async fn fetch_quota(
     access_token: &str,
@@ -391,6 +393,42 @@ pub async fn fetch_quota_with_cache(
                 // Use debug level for detailed info to avoid console noise
                 tracing::debug!("Quota API returned {} models", quota_response.models.len());
 
+                let mut official_supported_ids = std::collections::HashSet::new();
+                for sort in &quota_response.agent_model_sorts {
+                    for group in &sort.groups {
+                        for id in &group.model_ids {
+                            official_supported_ids.insert(id.trim().to_lowercase());
+                        }
+                    }
+                }
+                for id in &quota_response.image_generation_model_ids {
+                    official_supported_ids.insert(id.trim().to_lowercase());
+                }
+                if let Some(ref tiered_map) = quota_response.tiered_model_ids {
+                    for ids in tiered_map.values() {
+                        for id in ids {
+                            official_supported_ids.insert(id.trim().to_lowercase());
+                        }
+                    }
+                }
+                let deprecated_redirects: std::collections::HashMap<String, String> =
+                    quota_response
+                        .deprecated_model_ids
+                        .as_ref()
+                        .map(|dep| {
+                            dep.iter()
+                                .map(|(old_id, info)| (old_id.clone(), info.new_model_id.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                crate::models::OfficialModelCatalog::sync_live_catalog(
+                    Some(email),
+                    quota_response.models.clone(),
+                    &official_supported_ids,
+                    quota_response.tiered_model_ids.as_ref(),
+                    (!deprecated_redirects.is_empty()).then_some(&deprecated_redirects),
+                );
+
                 for (name, info) in quota_response.models {
                     if let Some(quota_info) = info.quota_info {
                         let percentage = quota_info
@@ -414,10 +452,10 @@ pub async fn fetch_quota_with_cache(
                                 display_name: info.display_name,
                                 supports_images: info.supports_images,
                                 supports_thinking: info.supports_thinking,
-                                thinking_budget: info.thinking_budget,
+                                thinking_budget: info.thinking_budget.map(|v| v as i32),
                                 recommended: info.recommended,
-                                max_tokens: info.max_tokens,
-                                max_output_tokens: info.max_output_tokens,
+                                max_tokens: info.max_tokens.map(|v| v as i32),
+                                max_output_tokens: info.max_output_tokens.map(|v| v as i32),
                                 supported_mime_types: info.supported_mime_types,
                             };
                             quota_data.add_model(model_quota);
@@ -1090,11 +1128,24 @@ mod endpoint_order_tests {
     }
 }
 
+/// 账号状态探测结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BanProbeOutcome {
+    /// 数据面推理端点明确返回封禁证据。
+    Banned(AccountBanInfo),
+    /// 数据面推理端点明确返回账号验证挑战，保留原始响应以提取验证链接。
+    ValidationRequired(String),
+    /// 数据面推理端点返回 2xx：账号当前可正常推理。
+    Healthy,
+    /// 网络错误 / 429 / 5xx / 非封禁类 403 等，无法判断（绝不能据此解封）。
+    Unknown,
+}
+
 const BAN_PROBE_ENDPOINTS: [&str; 2] = [
     "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
     "https://cloudcode-pa.googleapis.com/v1internal:generateContent",
 ];
-const BAN_PROBE_MODEL: &str = "gemini-3.8-flash-medium";
+
 async fn create_chrome_client(account_id: Option<&str>) -> rquest::Client {
     if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
         pool.get_effective_client(account_id, 15).await
@@ -1102,44 +1153,92 @@ async fn create_chrome_client(account_id: Option<&str>) -> rquest::Client {
         crate::utils::http::get_client()
     }
 }
-fn healthy_probe_response(status: u16, body: &str) -> bool {
-    !crate::models::account::is_html_error_page(body)
-        && (200..300).contains(&status)
-        && body.contains("\"candidates\"")
+
+fn with_consumer_track(request: rquest::RequestBuilder, enabled: bool) -> rquest::RequestBuilder {
+    if enabled {
+        request.header("X-Aicode-Account-Track", "consumer")
+    } else {
+        request
+    }
 }
 
-#[test]
-fn only_inference_success_can_clear_403() {
-    assert!(healthy_probe_response(200, r#"{"candidates":[]}"#));
-    assert!(!healthy_probe_response(200, "<html>proxy</html>"));
-    assert!(!healthy_probe_response(200, "{}"));
-    assert!(!healthy_probe_response(403, "{}"));
+fn is_validation_challenge_body(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    lower.contains("validation_required")
+        || lower.contains("validation_url")
+        || lower.contains("verify your account")
+        || lower.contains("further action is required")
 }
 
-pub async fn probe_account_ban(
-    access_token: &str,
+/// 纯函数：把一次探针响应归类为封禁 / 验证挑战 / 健康 / 未知。
+pub(crate) fn classify_ban_probe_response(status: u16, body: &str) -> BanProbeOutcome {
+    if crate::models::account::is_html_error_page(body) {
+        return BanProbeOutcome::Unknown;
+    }
+
+    if (200..300).contains(&status) {
+        if body.contains("\"candidates\"") {
+            return BanProbeOutcome::Healthy;
+        }
+        return BanProbeOutcome::Unknown;
+    }
+    if status != 403 {
+        return BanProbeOutcome::Unknown;
+    }
+
+    if let Some(info) = AccountBanInfo::classify_upstream(403, body) {
+        return BanProbeOutcome::Banned(info);
+    }
+    if is_validation_challenge_body(body) {
+        return BanProbeOutcome::ValidationRequired(body.to_string());
+    }
+    BanProbeOutcome::Unknown
+}
+
+fn format_ban_probe_outcome_label(outcome: &BanProbeOutcome) -> String {
+    match outcome {
+        BanProbeOutcome::Healthy => "Healthy".to_string(),
+        BanProbeOutcome::Banned(info) => format!("Banned({})", info.code),
+        BanProbeOutcome::ValidationRequired(_) => "ValidationRequired".to_string(),
+        BanProbeOutcome::Unknown => "Unknown".to_string(),
+    }
+}
+
+// Only log fixed labels. Even short JSON responses can contain credentials.
+fn probe_response_detail(body: &str) -> &'static str {
+    if body.trim_start().starts_with('<') {
+        "HTML"
+    } else if body.trim().is_empty() {
+        "empty"
+    } else if serde_json::from_str::<serde_json::Value>(body).is_ok() {
+        "JSON"
+    } else {
+        "text"
+    }
+}
+
+fn build_ban_probe_payload(
     project_id: Option<&str>,
     account_id: Option<&str>,
-    fresh: &QuotaData,
-) -> bool {
-    let probe_model = fresh
-        .model_forwarding_rules
-        .get(BAN_PROBE_MODEL)
-        .map(String::as_str)
-        .unwrap_or(BAN_PROBE_MODEL);
-    // 对齐常规代理请求的 Chrome TLS/JA3 指纹，降低后台探针与正常流量之间的特征差异（#4201）
-    let client = create_chrome_client(account_id).await;
-    // 使用官方 wrap_request 生成 100% 完整的 Antigravity 正式出站报文（含 sessionId,
-    // systemInstruction, generationConfig.thinkingConfig, 官方 requestId 与 userAgent），
-    // 彻底解决报文结构不完整被 Google WAF 判定为异常流量导致 429 RESOURCE_EXHAUSTED 的缺陷。
-    let session_id = format!(
-        "ban_probe_{}_{}",
-        chrono::Utc::now().timestamp_millis(),
-        &uuid::Uuid::new_v4().to_string()[..8]
-    );
+    account_email: Option<&str>,
+    session_id: &str,
+) -> Option<(String, serde_json::Value)> {
+    use crate::models::OfficialModelCatalog;
 
+    let resolved_email = account_email
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            account_id
+                .and_then(|id| crate::modules::account::load_account(id).ok())
+                .map(|acc| acc.email)
+        });
+
+    let probe_model =
+        OfficialModelCatalog::select_probe_model_for_account(resolved_email.as_deref())?;
     let base_request = json!({
-        "model": probe_model,
+        "model": &probe_model,
         "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
         "systemInstruction": {
             "role": "user",
@@ -1158,38 +1257,311 @@ pub async fn probe_account_ban(
     let payload = crate::proxy::mappers::gemini::wrapper::wrap_request(
         &base_request,
         project_id.unwrap_or(""),
-        probe_model,
+        &probe_model,
         account_id,
-        Some(&session_id),
+        Some(session_id),
         None,
     );
+    Some((probe_model, payload))
+}
+
+/// 探测账号是否被上游封禁或可恢复。
+pub async fn probe_account_ban(
+    access_token: &str,
+    project_id: Option<&str>,
+    account_id: Option<&str>,
+    account_email: Option<&str>,
+) -> BanProbeOutcome {
+    let account_label = account_email
+        .filter(|s| !s.trim().is_empty())
+        .or(account_id)
+        .unwrap_or("<unknown>");
+
+    let session_id = format!(
+        "ban_probe_{}_{}",
+        chrono::Utc::now().timestamp_millis(),
+        &uuid::Uuid::new_v4().to_string()[..8]
+    );
+
+    let Some((probe_model, payload)) =
+        build_ban_probe_payload(project_id, account_id, account_email, &session_id)
+    else {
+        tracing::debug!("No active catalog model available for ban probe");
+        crate::modules::logger::log_info(&format!(
+            "[Probe] account={} model=none endpoint=none status=skipped outcome=Unknown detail=\"no eligible catalog model available for account\"",
+            account_label
+        ));
+        return BanProbeOutcome::Unknown;
+    };
+
+    // 对齐常规代理请求的 Chrome TLS/JA3 指纹，降低后台探针与正常流量之间的特征差异（#4201）
+    let client = create_chrome_client(account_id).await;
+    let mut last_outcome = BanProbeOutcome::Unknown;
 
     for ep_url in BAN_PROBE_ENDPOINTS {
-        let response = client
+        let request = client
             .post(ep_url)
             .timeout(std::time::Duration::from_secs(15))
             .bearer_auth(access_token)
             .header(
                 rquest::header::USER_AGENT,
-                crate::constants::NATIVE_OAUTH_USER_AGENT.as_str(),
+                crate::constants::USER_AGENT.as_str(),
             )
-            // 显式声明 Connection: close，禁止复用 Google 403 封号后被切断的 TCP 连接，
-            // 彻底根除短时连续探测时的 UNEXPECTED_EOF / 假 Unknown 异常
+            // 显式声明 Connection: close，禁止复用 Google 403 封号后被切断的 TCP 连接
             .header(rquest::header::CONNECTION, "close")
-            .json(&payload)
+            .json(&payload);
+        // [Issue #4357] 消费级账号（aicode-consumers）探针请求携带轨道头
+        let response = with_consumer_track(request, project_id == Some("aicode-consumers"))
             .send()
             .await;
 
-        if let Ok(response) = response {
-            let status = response.status().as_u16();
-            let text = response.text().await.unwrap_or_default();
-            if healthy_probe_response(status, &text) {
-                return true;
+        match response {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                let text = response.text().await.unwrap_or_default();
+                let outcome = classify_ban_probe_response(status, &text);
+                tracing::debug!(
+                    account = account_id.unwrap_or("<unknown>"),
+                    model = %probe_model,
+                    endpoint = ep_url,
+                    %status,
+                    outcome = %format_ban_probe_outcome_label(&outcome),
+                    "Ban probe completed"
+                );
+                let detail = if matches!(outcome, BanProbeOutcome::Healthy) {
+                    "ok (candidates)".to_string()
+                } else {
+                    probe_response_detail(&text).to_string()
+                };
+                crate::modules::logger::log_info(&format!(
+                    "[Probe] account={} model={} endpoint={} status={} outcome={} detail=\"{}\"",
+                    account_label,
+                    probe_model,
+                    ep_url,
+                    status,
+                    format_ban_probe_outcome_label(&outcome),
+                    detail
+                ));
+                match outcome {
+                    BanProbeOutcome::Banned(_)
+                    | BanProbeOutcome::ValidationRequired(_)
+                    | BanProbeOutcome::Healthy => return outcome,
+                    BanProbeOutcome::Unknown => {
+                        last_outcome = outcome;
+                        continue;
+                    }
+                }
             }
-            if status == 403 && !crate::models::account::is_non_account_403_error(&text) {
-                return false;
+            Err(e) => {
+                let detail = if e.is_timeout() {
+                    "timeout"
+                } else {
+                    "transport"
+                };
+                crate::modules::logger::log_info(&format!(
+                    "[Probe] account={} model={} endpoint={} status=network_error outcome=Unknown detail=\"{}\"",
+                    account_label,
+                    probe_model,
+                    ep_url,
+                    detail
+                ));
+                continue;
             }
         }
     }
-    false
+
+    last_outcome
+}
+
+#[cfg(test)]
+mod ban_probe_tests {
+    use super::*;
+
+    #[test]
+    fn test_ban_probe_payload_requires_account_cache() {
+        let _guard = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let temp_dir =
+            std::env::temp_dir().join(format!("abv_probe_cold_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let prev_env = std::env::var("ABV_DATA_DIR").ok();
+        std::env::set_var("ABV_DATA_DIR", &temp_dir);
+
+        assert!(build_ban_probe_payload(
+            Some("fixture-project"),
+            Some("fixture-account"),
+            None,
+            "fixture-session"
+        )
+        .is_none());
+        if let Some(prev) = prev_env {
+            std::env::set_var("ABV_DATA_DIR", prev);
+        } else {
+            std::env::remove_var("ABV_DATA_DIR");
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_ban_probe_payload_filters_by_account_live_cache_models() {
+        let _guard = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let temp_dir =
+            std::env::temp_dir().join(format!("abv_probe_acct_filter_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let prev_env = std::env::var("ABV_DATA_DIR").ok();
+        std::env::set_var("ABV_DATA_DIR", &temp_dir);
+
+        let free_available = vec![
+            "gemini-3.1-flash-image",
+            "gemini-3.8-flash-tiered",
+            "gemini-4-hydrogen-low",
+            "gemini-helium-low",
+            "gemini-nano-banana-3",
+        ];
+        let live_cache_json = serde_json::json!({
+            "schemaVersion": 1,
+            "updatedAt": 1_760_000_000,
+            "accounts": {
+                "ultra@example.com": ["gemini-3.5-flash-lite", "gemini-4-neon-high"],
+                "free@example.com": free_available
+            },
+            "models": {},
+            "accountTieredModels": {
+                "ultra@example.com": {
+                    "flashLite": ["gemini-3.5-flash-lite"],
+                    "flash": ["gemini-4-neon-high"]
+                }
+            },
+            "resolvedBackgroundModel": "gemini-3.5-flash-lite"
+        });
+        std::fs::write(
+            temp_dir.join(crate::models::official_model::LIVE_CACHE_FILE_NAME),
+            serde_json::to_string_pretty(&live_cache_json).unwrap(),
+        )
+        .unwrap();
+
+        let (selected_model, payload) = build_ban_probe_payload(
+            Some("aicode-consumers"),
+            Some("free-acc-id"),
+            Some("free@example.com"),
+            "session-free",
+        )
+        .expect("free account must pick an available probe model");
+
+        if let Some(prev) = prev_env {
+            std::env::set_var("ABV_DATA_DIR", prev);
+        } else {
+            std::env::remove_var("ABV_DATA_DIR");
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        assert!(
+            free_available.contains(&selected_model.as_str()),
+            "selected probe model {selected_model} must be in free account's available list {free_available:?}"
+        );
+        assert_ne!(selected_model, "gemini-3.8-flash-medium");
+        assert_ne!(selected_model, "gemini-3.5-flash-lite");
+        assert_eq!(payload["model"], selected_model);
+        assert_eq!(payload["request"]["model"], payload["model"]);
+        assert_eq!(payload["project"], "aicode-consumers");
+        assert!(payload["request"]["systemInstruction"].is_object());
+        assert!(payload["request"]["generationConfig"]["thinkingConfig"].is_object());
+        assert!(payload["request"]["sessionId"].is_string());
+    }
+
+    #[test]
+    fn test_ban_probe_classifies_only_high_confidence_tos_403_as_banned() {
+        let tos = r#"{"error":{"code":403,"message":"This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com"}]}}"#;
+        match classify_ban_probe_response(403, tos) {
+            BanProbeOutcome::Banned(info) => {
+                assert_eq!(info.code, "TOS_VIOLATION");
+                assert!(info.message.to_lowercase().contains("terms of service"));
+            }
+            other => panic!("expected Banned, got {:?}", other),
+        }
+
+        assert_eq!(
+            classify_ban_probe_response(
+                200,
+                r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#
+            ),
+            BanProbeOutcome::Healthy
+        );
+        assert_eq!(
+            classify_ban_probe_response(200, "{}"),
+            BanProbeOutcome::Unknown
+        );
+        assert_eq!(
+            classify_ban_probe_response(200, "<html>Proxy Error</html>"),
+            BanProbeOutcome::Unknown
+        );
+
+        let validation = r#"{"error":{"code":403,"message":"validation_required","details":[{"metadata":{"validation_url":"https://accounts.google.com/challenge"}}]}}"#;
+        assert_eq!(
+            classify_ban_probe_response(403, validation),
+            BanProbeOutcome::ValidationRequired(validation.to_string())
+        );
+        for body in [
+            r#"{"error":{"code":403,"message":"User location is not supported for the API use."}}"#,
+            r#"{"error":{"code":403,"message":"Model not found or not available for this account"}}"#,
+            r#"{"error":{"code":403,"message":"Permission denied for model gemini-3-pro"}}"#,
+        ] {
+            assert_eq!(
+                classify_ban_probe_response(403, body),
+                BanProbeOutcome::Unknown,
+                "403 without high-confidence TOS evidence must stay Unknown: {body}"
+            );
+        }
+        assert_eq!(
+            classify_ban_probe_response(429, "{}"),
+            BanProbeOutcome::Unknown
+        );
+        assert_eq!(
+            classify_ban_probe_response(500, "{}"),
+            BanProbeOutcome::Unknown
+        );
+        assert_eq!(
+            classify_ban_probe_response(400, "{}"),
+            BanProbeOutcome::Unknown
+        );
+    }
+
+    #[test]
+    fn test_ban_probe_ignores_html_responses() {
+        for (status, body) in [
+            (
+                200,
+                r#"<!doctype html><html>Unexpected response: "candidates"</html>"#,
+            ),
+            (403, "<!doctype html><html>Verify your account</html>"),
+            (
+                403,
+                "<!doctype html><html>Account has been suspended</html>",
+            ),
+        ] {
+            assert_eq!(
+                classify_ban_probe_response(status, body),
+                BanProbeOutcome::Unknown
+            );
+        }
+    }
+
+    #[test]
+    fn test_ban_probe_does_not_treat_generic_permission_denied_as_ban() {
+        let body = r#"{"error":{"code":403,"message":"The caller does not have permission","status":"PERMISSION_DENIED"}}"#;
+        assert_eq!(
+            classify_ban_probe_response(403, body),
+            BanProbeOutcome::Unknown
+        );
+    }
+
+    #[test]
+    fn test_probe_log_never_includes_response_content() {
+        assert_eq!(probe_response_detail("<html>secret</html>"), "HTML");
+        assert_eq!(probe_response_detail(r#"{"token":"secret"}"#), "JSON");
+        assert_eq!(probe_response_detail("Bearer secret"), "text");
+    }
 }

@@ -481,6 +481,10 @@ impl TokenManager {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
                 || account
+                    .get("banned")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                || account
                     .get("quota")
                     .and_then(|q| q.get("is_forbidden"))
                     .and_then(|v| v.as_bool())
@@ -522,6 +526,14 @@ impl TokenManager {
             .get("proxy_disabled_reason")
             .and_then(|v| v.as_str())
             .unwrap_or("");
+
+        if account
+            .get("banned")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
 
         if is_proxy_disabled && disabled_reason != "quota_protection" {
             // Account manually disabled

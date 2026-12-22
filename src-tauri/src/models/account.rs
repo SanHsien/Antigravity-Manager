@@ -13,6 +13,232 @@ pub struct LiveLimitStatus {
     pub message: Option<String>,
 }
 
+/// 上游封禁证据（如 TOS_VIOLATION）。
+///
+/// 控制面端点（`loadCodeAssist` / `fetchAvailableModels` /
+/// `retrieveUserQuotaSummary` / `countTokens`）对被 TOS 封禁的账号仍会返回 200；
+/// 只有数据面推理端点（`v1internal:generateContent` / `streamGenerateContent`）
+/// 会在鉴权层返回 403。因此封禁探测必须发送最小推理请求，且配额刷新成功
+/// 绝不能作为解封依据；只有数据面探针恢复 2xx 后才可清除封禁。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountBanInfo {
+    /// 上游 reason code，如 `TOS_VIOLATION`。
+    pub code: String,
+    /// 上游返回的可读错误消息。
+    pub message: String,
+    /// 申诉链接（若上游提供）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appeal_url: Option<String>,
+}
+
+impl AccountBanInfo {
+    /// 判断一次上游响应是否属于账号级封禁。
+    ///
+    /// 只接受 403；429/5xx/网络错误都属于「状态未知」，绝不能据此封号。
+    pub fn classify_upstream(status: u16, body: &str) -> Option<Self> {
+        if status != 403 {
+            return None;
+        }
+        Self::classify_text(body)
+    }
+
+    /// 从 403 响应体（原始 JSON 或已拼接的日志文本）中识别封禁证据。
+    pub fn classify_text(body: &str) -> Option<Self> {
+        let lower = body.to_lowercase();
+
+        const BAN_REASON_CODES: [&str; 8] = [
+            "tos_violation",
+            "terms_of_service_violation",
+            "policy_violation",
+            "abuse_detected",
+            "account_suspended",
+            "account_banned",
+            "user_disabled",
+            "account_disabled",
+        ];
+        const BAN_PHRASES: [&str; 6] = [
+            "violation of terms of service",
+            "violation of the terms of service",
+            "service has been disabled in this account",
+            "account has been suspended",
+            "account is suspended",
+            "account has been disabled",
+        ];
+
+        let reason_code = BAN_REASON_CODES
+            .iter()
+            .find(|code| lower.contains(*code))
+            .map(|code| (*code).to_string());
+        let has_phrase = BAN_PHRASES.iter().any(|phrase| lower.contains(*phrase));
+
+        if reason_code.is_none() && !has_phrase {
+            return None;
+        }
+
+        let mut message: Option<String> = None;
+        let mut code = reason_code;
+        let mut appeal_url: Option<String> = None;
+
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) {
+            Self::extract_from_json(&parsed, &mut message, &mut code, &mut appeal_url);
+
+            if let Some(inner) = parsed.get("error").and_then(|value| value.as_str()) {
+                if let Ok(inner_parsed) = serde_json::from_str::<serde_json::Value>(inner) {
+                    Self::extract_from_json(
+                        &inner_parsed,
+                        &mut message,
+                        &mut code,
+                        &mut appeal_url,
+                    );
+                }
+            }
+        }
+
+        let fallback_message = body
+            .trim()
+            .strip_prefix("Forbidden (403): ")
+            .unwrap_or_else(|| body.trim());
+        let message = message
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| {
+                if fallback_message.is_empty() {
+                    "Upstream account ban detected".to_string()
+                } else {
+                    fallback_message.chars().take(800).collect()
+                }
+            });
+
+        if appeal_url.is_none() {
+            appeal_url = Self::extract_url_from_text(body);
+        }
+
+        Some(Self {
+            code: code.unwrap_or_else(|| "BANNED".to_string()),
+            message,
+            appeal_url: appeal_url.map(|url| {
+                url.replace("\\u0026", "&")
+                    .trim()
+                    .trim_end_matches(|c: char| matches!(c, ',' | '"' | '\\' | '}' | ']'))
+                    .to_string()
+            }),
+        })
+    }
+
+    /// 从任意文本中提取完整 URL（支持 JSON 转义的 `https:\/\/...`）。
+    pub fn extract_url_from_text(text: &str) -> Option<String> {
+        let source = text
+            .find("appeal_url")
+            .map(|index| &text[index..])
+            .or_else(|| text.find("validation_url").map(|index| &text[index..]))
+            .unwrap_or(text);
+
+        let regex = regex::Regex::new(r#"https?:\\?/\\?/[^\s"']+"#).ok()?;
+        let matched = regex.find(source)?.as_str();
+        let decoded = matched
+            .replace("\\/", "/")
+            .replace("\\u0026", "&")
+            .replace("\\u003d", "=")
+            .replace("&amp;", "&");
+        let trimmed = decoded
+            .trim_end_matches(|c: char| matches!(c, ',' | '"' | '\\' | '}' | ']' | ')' | '.'));
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
+    }
+
+    fn extract_from_json(
+        parsed: &serde_json::Value,
+        message: &mut Option<String>,
+        code: &mut Option<String>,
+        appeal_url: &mut Option<String>,
+    ) {
+        let error = parsed.get("error").unwrap_or(parsed);
+
+        if message.is_none() {
+            if let Some(value) = error.get("message").and_then(|value| value.as_str()) {
+                *message = Some(value.to_string());
+            }
+        }
+
+        if let Some(details) = error.get("details").and_then(|value| value.as_array()) {
+            for detail in details {
+                if let Some(reason) = detail.get("reason").and_then(|value| value.as_str()) {
+                    let lower_reason = reason.to_lowercase();
+                    if [
+                        "violation",
+                        "suspend",
+                        "account_disabled",
+                        "user_disabled",
+                        "ban",
+                    ]
+                    .iter()
+                    .any(|marker| lower_reason.contains(marker))
+                    {
+                        *code = Some(reason.to_string());
+                    }
+                }
+
+                if appeal_url.is_none() {
+                    if let Some(url) = detail
+                        .get("metadata")
+                        .and_then(|metadata| metadata.get("appeal_url"))
+                        .and_then(|value| value.as_str())
+                    {
+                        *appeal_url = Some(url.to_string());
+                    }
+                }
+
+                if appeal_url.is_none() {
+                    if let Some(url) = detail
+                        .get("links")
+                        .and_then(|value| value.as_array())
+                        .and_then(|links| {
+                            links.iter().find_map(|link| {
+                                let description = link
+                                    .get("description")
+                                    .and_then(|value| value.as_str())
+                                    .unwrap_or_default()
+                                    .to_lowercase();
+                                if description.contains("appeal") {
+                                    link.get("url")
+                                        .and_then(|value| value.as_str())
+                                        .map(|value| value.to_string())
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                    {
+                        *appeal_url = Some(url);
+                    }
+                }
+            }
+        }
+
+        if appeal_url.is_none() {
+            if let Some(url) = error.get("appeal_url").and_then(|value| value.as_str()) {
+                *appeal_url = Some(url.to_string());
+            }
+        }
+    }
+}
+
+/// 最近一次数据面推理探针的结论。
+///
+/// `Unknown` 只表示本次无法判断，绝不等同于健康；账号锁仍由 `banned` /
+/// `validation_blocked` / `quota.is_forbidden` 独立表达。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountProbeState {
+    Healthy,
+    ValidationRequired,
+    Banned,
+    #[default]
+    Unknown,
+}
+
 /// 账号数据结构
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -59,12 +285,39 @@ pub struct Account {
     /// [NEW] 验证阻止截止时间戳
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_blocked_until: Option<i64>,
+    /// 最近一次观察到验证挑战的时间，用于诊断展示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_blocked_at: Option<i64>,
+    /// 账号级验证/封禁锁版本；每次新增或更新系统锁时递增，用于拒绝旧探针解锁并发新增的锁。
+    #[serde(default)]
+    pub system_lock_revision: u64,
     /// [NEW] 验证阻止原因
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_blocked_reason: Option<String>,
     /// [NEW] 验证链接 URL (#1522)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_url: Option<String>,
+    /// 上游已确认的账号封禁（如 TOS_VIOLATION）。
+    #[serde(default)]
+    pub banned: bool,
+    /// 封禁原因码（如 `TOS_VIOLATION`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banned_code: Option<String>,
+    /// 封禁原因（上游可读错误消息）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banned_reason: Option<String>,
+    /// 封禁发现时间戳。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banned_at: Option<i64>,
+    /// 封禁申诉链接（若上游提供）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ban_appeal_url: Option<String>,
+    /// 上次获得确定性数据面推理探针结论的时间戳。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ban_probed_at: Option<i64>,
+    /// 最近一次数据面推理探针结论；旧账号缺失时按未知处理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_state: Option<AccountProbeState>,
     pub created_at: i64,
     pub last_used: i64,
     /// 绑定的代理 ID (None = 使用全局代理池)
@@ -100,8 +353,17 @@ impl Account {
             live_limited_models: HashMap::new(),
             validation_blocked: false,
             validation_blocked_until: None,
+            validation_blocked_at: None,
+            system_lock_revision: 0,
             validation_blocked_reason: None,
             validation_url: None,
+            banned: false,
+            banned_code: None,
+            banned_reason: None,
+            banned_at: None,
+            ban_appeal_url: None,
+            last_ban_probed_at: None,
+            probe_state: None,
             created_at: now,
             last_used: now,
             proxy_id: None,
@@ -112,6 +374,50 @@ impl Account {
 
     pub fn update_last_used(&mut self) {
         self.last_used = chrono::Utc::now().timestamp();
+    }
+
+    /// 当前账号是否处于上游确认的封禁状态。
+    pub fn is_banned(&self) -> bool {
+        self.banned
+    }
+
+    /// 将持久化的封禁状态还原为结构化证据。
+    pub fn ban_info(&self) -> Option<AccountBanInfo> {
+        if !self.banned {
+            return None;
+        }
+        Some(AccountBanInfo {
+            code: self
+                .banned_code
+                .clone()
+                .unwrap_or_else(|| "BANNED".to_string()),
+            message: self.banned_reason.clone().unwrap_or_default(),
+            appeal_url: self.ban_appeal_url.clone(),
+        })
+    }
+
+    /// 验证锁是否生效。
+    pub fn is_validation_block_active(&self, _now: i64) -> bool {
+        self.validation_blocked
+    }
+
+    /// 验证锁是否已过自动重探冷却期（仍保持阻断，仅允许再次探测）。
+    pub fn is_validation_reprobe_due(&self, now: i64) -> bool {
+        self.validation_blocked
+            && self
+                .validation_blocked_until
+                .map_or(true, |until| until <= now)
+    }
+
+    /// 合并一次探针观测；旧观测不能覆盖并发期间更新的结论。
+    pub fn merge_probe_observation(&mut self, observed_at: i64, state: AccountProbeState) {
+        if self
+            .last_ban_probed_at
+            .is_none_or(|previous| observed_at >= previous)
+        {
+            self.last_ban_probed_at = Some(observed_at);
+            self.probe_state = Some(state);
+        }
     }
 
     pub fn update_quota(&mut self, mut quota: QuotaData) {
@@ -161,6 +467,76 @@ impl Account {
             }
         }
         quota.ensure_subscription_tier();
+
+        // Daily/Sandbox 配额端点对被封禁与 403 账号仍返回 200；一次成功的配额快照
+        // 不能抵消数据面推理探针尚未解除的封禁、验证阻断与 403 锁定。
+        let had_validation_lock = self.validation_blocked;
+        let had_hard_lock = self.banned
+            || self.quota.as_ref().is_some_and(|existing| {
+                existing.is_forbidden
+                    && classify_lock_reason(existing.forbidden_reason.as_deref().unwrap_or(""))
+                        != AccountLockKind::Validation
+            })
+            || (self.proxy_disabled
+                && self.proxy_disabled_reason.as_deref().is_some_and(|reason| {
+                    matches!(
+                        classify_lock_reason(reason),
+                        AccountLockKind::HardForbidden | AccountLockKind::Banned
+                    )
+                }));
+
+        if had_validation_lock && !had_hard_lock {
+            quota.is_forbidden = true;
+            quota.forbidden_reason = Some(
+                self.validation_blocked_reason
+                    .clone()
+                    .unwrap_or_else(|| "VALIDATION_REQUIRED".to_string()),
+            );
+        }
+
+        if had_hard_lock {
+            quota.is_forbidden = true;
+            if quota.forbidden_reason.is_none()
+                || quota
+                    .forbidden_reason
+                    .as_deref()
+                    .is_some_and(|r| classify_lock_reason(r) == AccountLockKind::Validation)
+            {
+                quota.forbidden_reason = self
+                    .banned_reason
+                    .clone()
+                    .or_else(|| {
+                        self.quota.as_ref().and_then(|e| {
+                            if classify_lock_reason(e.forbidden_reason.as_deref().unwrap_or(""))
+                                != AccountLockKind::Validation
+                            {
+                                e.forbidden_reason.clone()
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .or_else(|| {
+                        if self.proxy_disabled
+                            && matches!(
+                                classify_lock_reason(
+                                    self.proxy_disabled_reason.as_deref().unwrap_or(""),
+                                ),
+                                AccountLockKind::HardForbidden | AccountLockKind::Banned
+                            )
+                        {
+                            self.proxy_disabled_reason.clone()
+                        } else {
+                            None
+                        }
+                    });
+            }
+            if self.banned {
+                quota.models.clear();
+                quota.quota_groups = None;
+            }
+        }
+
         self.quota = Some(quota);
     }
 }
@@ -543,5 +919,159 @@ mod endpoint_tests {
         assert!(!is_non_account_403_error(
             "Forbidden (403): Access denied to models/gemini-3-pro"
         ));
+    }
+
+    #[test]
+    fn detects_tos_ban_and_extracts_appeal_url() {
+        let body = r#"{
+            "error": {
+                "code": 403,
+                "message": "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.",
+                "status": "PERMISSION_DENIED",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "TOS_VIOLATION",
+                    "domain": "cloudcode-pa.googleapis.com",
+                    "metadata": {
+                        "uiMessage": "true",
+                        "appeal_url": "https://forms.gle/hGzM9MEUv2azZsrb9",
+                        "appeal_url_link_text": "Submit Appeal"
+                    }
+                }]
+            }
+        }"#;
+
+        let info = AccountBanInfo::classify_upstream(403, body).expect("must detect TOS ban");
+        assert_eq!(info.code, "TOS_VIOLATION");
+        assert!(info.message.contains("violation of Terms of Service"));
+        assert_eq!(
+            info.appeal_url.as_deref(),
+            Some("https://forms.gle/hGzM9MEUv2azZsrb9")
+        );
+    }
+
+    #[test]
+    fn ignores_non_ban_403_and_non_403_statuses() {
+        let validation = r#"{"error":{"code":403,"message":"Validation required","status":"PERMISSION_DENIED","details":[{"reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"https://example.test/verify"}}]}}"#;
+        assert!(AccountBanInfo::classify_upstream(403, validation).is_none());
+
+        let ban_body = r#"{"error":{"code":403,"message":"violation of Terms of Service","status":"PERMISSION_DENIED"}}"#;
+        assert!(AccountBanInfo::classify_upstream(429, ban_body).is_none());
+        assert!(AccountBanInfo::classify_upstream(500, ban_body).is_none());
+
+        let model_suspension = r#"{"error":{"code":403,"message":"This model is temporarily suspended for this account"}}"#;
+        assert!(
+            AccountBanInfo::classify_upstream(403, model_suspension).is_none(),
+            "model-level suspension must not ban the whole account"
+        );
+    }
+
+    #[test]
+    fn extracts_full_escaped_appeal_url_without_truncation() {
+        let raw = r#"Forbidden (403): {"error":{"message":"violation of Terms of Service","details":[{"metadata":{"appeal_url":"https:\/\/example.com\/appeal?token=abc\u0026next=https%3A%2F%2Fx.test%2Fa"}}]}}"#;
+        let url = AccountBanInfo::extract_url_from_text(raw).expect("must extract URL");
+        assert_eq!(
+            url,
+            "https://example.com/appeal?token=abc&next=https%3A%2F%2Fx.test%2Fa"
+        );
+
+        let info = AccountBanInfo::classify_text(raw).expect("must classify ban");
+        assert_eq!(
+            info.appeal_url.as_deref(),
+            Some("https://example.com/appeal?token=abc&next=https%3A%2F%2Fx.test%2Fa")
+        );
+    }
+
+    #[test]
+    fn banned_account_keeps_quota_forbidden_after_successful_refresh() {
+        let token = TokenData::new(
+            "test".into(),
+            "test".into(),
+            3600,
+            None,
+            None,
+            None,
+            false,
+            None,
+        );
+        let mut account = Account::new("test".into(), "test@test.invalid".into(), token);
+        account.banned = true;
+        account.banned_code = Some("TOS_VIOLATION".into());
+        account.banned_reason = Some("violation of Terms of Service".into());
+
+        let mut fresh_quota = QuotaData::new();
+        fresh_quota.is_forbidden = false;
+        account.update_quota(fresh_quota);
+
+        let quota = account.quota.as_ref().unwrap();
+        assert!(
+            quota.is_forbidden,
+            "daily quota success must not lift a ban"
+        );
+        assert_eq!(
+            quota.forbidden_reason.as_deref(),
+            Some("violation of Terms of Service")
+        );
+    }
+
+    #[test]
+    fn forbidden_account_keeps_quota_forbidden_after_successful_daily_refresh() {
+        let token = TokenData::new(
+            "test".into(),
+            "test".into(),
+            3600,
+            None,
+            None,
+            None,
+            false,
+            None,
+        );
+        let mut account = Account::new("test".into(), "test@test.invalid".into(), token);
+        account.banned = false;
+        account.proxy_disabled = true;
+        account.proxy_disabled_reason = Some("Forbidden (403): Location not supported".into());
+        let mut q = QuotaData::new();
+        q.is_forbidden = true;
+        q.forbidden_reason = Some("Forbidden (403): Location not supported".into());
+        account.quota = Some(q);
+
+        let mut fresh_quota = QuotaData::new();
+        fresh_quota.is_forbidden = false;
+        account.update_quota(fresh_quota);
+
+        let quota = account.quota.as_ref().unwrap();
+        assert!(
+            quota.is_forbidden,
+            "403 锁定账号接收日配额快照时不得丢失 is_forbidden 状态"
+        );
+        assert_eq!(
+            quota.forbidden_reason.as_deref(),
+            Some("Forbidden (403): Location not supported")
+        );
+    }
+
+    #[test]
+    fn does_not_classify_generic_third_party_or_appeal_only_response() {
+        let body = r#"{
+            "error": {
+                "code": 403,
+                "message": "Account blocked due to detection of unauthorized third-party software. Appeal here: https://docs.google.com/forms/d/e/1FAIpQLScOJWibQ_-hYuVv63kJTgEqlgAaOwRLGFTbXm-QY1gz8U0CGA/viewform",
+                "status": "PERMISSION_DENIED"
+            }
+        }"#;
+
+        assert!(AccountBanInfo::classify_upstream(403, body).is_none());
+    }
+
+    #[test]
+    fn ignores_risk_control_and_temporary_lock_responses() {
+        let suspicious = r#"{"error":{"code":403,"message":"We detected unusual activity. Verify your account.","details":[{"reason":"SUSPICIOUS_ACTIVITY","metadata":{"validation_url":"https://example.test/verify"}}]}}"#;
+        assert!(AccountBanInfo::classify_upstream(403, suspicious).is_none());
+
+        let null_appeal = r#"{"error":{"code":403,"message":"User not authorized to access model claude-3-5-sonnet","details":[{"reason":"MODEL_ACCESS_DENIED","metadata":{"appeal_url":null}}]}}"#;
+        assert!(AccountBanInfo::classify_upstream(403, null_appeal).is_none());
+
+        let temporary_lock = r#"{"error":{"code":403,"message":"This account is locked for 60 minutes due to repeated requests."}}"#;
+        assert!(AccountBanInfo::classify_upstream(403, temporary_lock).is_none());
     }
 }

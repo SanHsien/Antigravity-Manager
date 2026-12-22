@@ -184,7 +184,9 @@ pub fn create_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                             // Execute refresh logic
                             if let Ok(mut account) = modules::load_account(&account_id) {
                                 // Use shared logic from modules::account
-                                match modules::account::fetch_quota_with_retry(&mut account).await {
+                                match modules::account::fetch_quota_with_retry_forced(&mut account)
+                                    .await
+                                {
                                     Ok(quota) => {
                                         // Save
                                         let _ = modules::update_account_quota(&account.id, quota);

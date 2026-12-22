@@ -17,8 +17,16 @@ export interface Account {
     custom_label?: string;  // 用户自定义标签
     validation_blocked?: boolean;
     validation_blocked_until?: number;
+    validation_blocked_at?: number;
     validation_blocked_reason?: string;
     validation_url?: string;
+    banned?: boolean;
+    banned_code?: string;
+    banned_reason?: string;
+    banned_at?: number;
+    ban_appeal_url?: string;
+    last_ban_probed_at?: number;
+    probe_state?: 'healthy' | 'validation_required' | 'banned' | 'unknown';
     created_at: number;
     last_used: number;
 }

@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::models::account::{classify_lock_reason, forbidden_model_scope, AccountLockKind};
 use crate::models::{
-    Account, AccountIndex, AccountSummary, DeviceProfile, DeviceProfileVersion, QuotaData,
-    TokenData,
+    Account, AccountBanInfo, AccountIndex, AccountSummary, DeviceProfile, DeviceProfileVersion,
+    QuotaData, TokenData,
 };
 use crate::modules;
 use once_cell::sync::Lazy;
@@ -19,7 +20,7 @@ static ACCOUNT_FILE_LOCKS: Lazy<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 fn get_account_lock(account_id: &str) -> Arc<Mutex<()>> {
-    let mut locks = ACCOUNT_FILE_LOCKS.lock().unwrap();
+    let mut locks = ACCOUNT_FILE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
     locks
         .entry(account_id.to_string())
         .or_insert_with(|| Arc::new(Mutex::new(())))
@@ -27,13 +28,16 @@ fn get_account_lock(account_id: &str) -> Arc<Mutex<()>> {
 }
 
 #[cfg(test)]
+pub(crate) static SHARED_TEST_ENV_LOCK: Lazy<std::sync::Mutex<()>> =
+    Lazy::new(|| std::sync::Mutex::new(()));
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use std::sync::Mutex as StdMutex;
 
-    // Global mutex to prevent concurrent test execution
-    static TEST_MUTEX: Lazy<StdMutex<()>> = Lazy::new(|| StdMutex::new(()));
+    // Share the global env mutex across all tests touching ABV_DATA_DIR
+    static TEST_MUTEX: &Lazy<std::sync::Mutex<()>> = &SHARED_TEST_ENV_LOCK;
 
     struct TestDataDir {
         path: PathBuf,
@@ -957,6 +961,461 @@ mod tests {
 
         account.quota = None;
         assert!(!should_skip_forbidden_in_batch_refresh(&account, now));
+    }
+
+    fn create_probe_test_account(account_id: &str) -> Account {
+        let now = chrono::Utc::now().timestamp();
+        let mut account = Account::new(
+            account_id.to_string(),
+            format!("{}@example.com", account_id),
+            TokenData::new(
+                "test_access_token".to_string(),
+                "test_refresh_token".to_string(),
+                3600,
+                Some(format!("{}@example.com", account_id)),
+                Some("test-project".to_string()),
+                None,
+                false,
+                None,
+            ),
+        );
+        account.name = Some("Probe Test".to_string());
+        account.token.expiry_timestamp = now + 3600;
+        save_account(&account).unwrap();
+        let mut index = AccountIndex::new();
+        index.accounts.push(AccountSummary {
+            id: account.id.clone(),
+            email: account.email.clone(),
+            name: account.name.clone(),
+            disabled: false,
+            proxy_disabled: false,
+            protected_models: HashSet::new(),
+            created_at: account.created_at,
+            last_used: account.last_used,
+        });
+        save_account_index(&index).unwrap();
+        account
+    }
+
+    fn healthy_test_quota() -> QuotaData {
+        let mut quota = QuotaData::new();
+        quota.models.push(crate::models::quota::ModelQuota {
+            name: "gemini-3.5-flash-lite".to_string(),
+            percentage: 100,
+            reset_time: String::new(),
+            display_name: None,
+            supports_images: None,
+            supports_thinking: None,
+            thinking_budget: None,
+            recommended: None,
+            max_tokens: None,
+            max_output_tokens: None,
+            supported_mime_types: None,
+        });
+        quota
+    }
+
+    #[tokio::test]
+    async fn test_forced_refresh_validation_probe_beats_quota_200_and_persists_lock() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+        let mut account = create_probe_test_account("probe-validation");
+        let reason = r#"{"error":{"code":403,"message":"VALIDATION_REQUIRED","details":[{"metadata":{"validation_url":"https://accounts.google.com/challenge"}}]}}"#;
+        let quota_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let quota_calls_clone = quota_calls.clone();
+
+        let quota = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fetch_quota_with_retry_ext_with(
+                &mut account,
+                true,
+                |_, _, _, _| {
+                    Box::pin(async {
+                        crate::modules::quota::BanProbeOutcome::ValidationRequired(
+                            reason.to_string(),
+                        )
+                    })
+                },
+                move |_, _, _, _| {
+                    quota_calls_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async { Ok((healthy_test_quota(), Some("test-project".to_string()))) })
+                },
+            ),
+        )
+        .await
+        .expect("refresh must not deadlock")
+        .unwrap();
+
+        assert!(quota.is_forbidden);
+        assert_eq!(quota_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        update_account_quota(&account.id, quota).unwrap();
+        let saved = load_account(&account.id).unwrap();
+        assert!(saved.validation_blocked);
+        assert!(saved.proxy_disabled);
+        assert_eq!(
+            saved.proxy_disabled_reason.as_deref(),
+            Some("validation_required")
+        );
+        assert_eq!(
+            saved.validation_url.as_deref(),
+            Some("https://accounts.google.com/challenge")
+        );
+        assert_eq!(
+            saved.probe_state,
+            Some(crate::models::AccountProbeState::ValidationRequired)
+        );
+        assert_eq!(
+            saved.validation_blocked_until,
+            saved
+                .last_ban_probed_at
+                .map(|observed_at| observed_at + 600)
+        );
+        assert!(saved.last_ban_probed_at.is_some());
+        assert!(saved.quota.as_ref().unwrap().is_forbidden);
+        std::env::remove_var("ABV_DATA_DIR");
+    }
+
+    #[tokio::test]
+    async fn test_unknown_probe_preserves_validation_lock_and_cooldown_does_not_recover() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+        let mut account = create_probe_test_account("probe-unknown");
+        let challenge_at = chrono::Utc::now().timestamp() - 601;
+        let starting_lock_revision = account.system_lock_revision;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            commit_probe_outcome(
+                &mut account,
+                crate::modules::quota::BanProbeOutcome::ValidationRequired(
+                    "VALIDATION_REQUIRED".to_string(),
+                ),
+                challenge_at,
+                starting_lock_revision,
+            ),
+        )
+        .await
+        .expect("validation probe commit must not deadlock")
+        .unwrap();
+
+        let quota = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fetch_quota_with_retry_ext_with(
+                &mut account,
+                true,
+                |_, _, _, _| Box::pin(async { crate::modules::quota::BanProbeOutcome::Unknown }),
+                |_, _, _, _| {
+                    Box::pin(async { Ok((healthy_test_quota(), Some("test-project".to_string()))) })
+                },
+            ),
+        )
+        .await
+        .expect("refresh must not deadlock")
+        .unwrap();
+
+        assert!(quota.is_forbidden);
+        update_account_quota(&account.id, quota).unwrap();
+        let saved = load_account(&account.id).unwrap();
+        assert!(saved.validation_blocked);
+        assert!(saved.is_validation_reprobe_due(chrono::Utc::now().timestamp()));
+        assert_eq!(
+            saved.probe_state,
+            Some(crate::models::AccountProbeState::Unknown)
+        );
+        std::env::remove_var("ABV_DATA_DIR");
+        assert_eq!(saved.validation_blocked_until, Some(challenge_at + 600));
+        assert_eq!(saved.last_ban_probed_at, Some(challenge_at));
+    }
+
+    #[tokio::test]
+    async fn test_unknown_probe_preserves_conclusive_cooldown_across_quota_write() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+        let mut account = create_probe_test_account("probe-cooldown");
+        let previous_probe = chrono::Utc::now().timestamp() - 21601;
+        account.merge_probe_observation(previous_probe, crate::models::AccountProbeState::Healthy);
+        save_account(&account).unwrap();
+
+        let quota = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fetch_quota_with_retry_ext_with(
+                &mut account,
+                true,
+                |_, _, _, _| Box::pin(async { crate::modules::quota::BanProbeOutcome::Unknown }),
+                |_, _, _, _| Box::pin(async { Ok((healthy_test_quota(), None)) }),
+            ),
+        )
+        .await
+        .expect("refresh must not deadlock")
+        .unwrap();
+        assert!(!quota.is_forbidden);
+        update_account_quota(&account.id, quota).unwrap();
+        let saved = load_account(&account.id).unwrap();
+        std::env::remove_var("ABV_DATA_DIR");
+
+        assert_eq!(saved.last_ban_probed_at, Some(previous_probe));
+        assert_eq!(
+            saved.probe_state,
+            Some(crate::models::AccountProbeState::Unknown)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_validation_recovery_requires_authoritative_healthy_probe() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+        let account = create_probe_test_account("probe-recovery");
+        mark_account_validation_blocked(
+            &account.id,
+            chrono::Utc::now().timestamp() - 1,
+            "VALIDATION_REQUIRED",
+        )
+        .unwrap();
+
+        let recovered = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            probe_validation_recovery_with(&account.id, chrono::Utc::now().timestamp(), |_, _| {
+                Box::pin(async { crate::modules::quota::BanProbeOutcome::Healthy })
+            }),
+        )
+        .await
+        .expect("recovery must not deadlock")
+        .unwrap();
+        assert!(recovered);
+        let saved = load_account(&account.id).unwrap();
+        assert!(!saved.validation_blocked);
+        assert!(!saved.proxy_disabled);
+        assert_eq!(
+            saved.probe_state,
+            Some(crate::models::AccountProbeState::Healthy)
+        );
+        std::env::remove_var("ABV_DATA_DIR");
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_validation_lock_beats_older_successful_probe() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+        let mut account = create_probe_test_account("probe-race");
+        let account_id = account.id.clone();
+
+        let quota = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fetch_quota_with_retry_ext_with(
+                &mut account,
+                true,
+                move |_, _, _, _| {
+                    let account_id = account_id.clone();
+                    Box::pin(async move {
+                        mark_account_validation_blocked(
+                            &account_id,
+                            chrono::Utc::now().timestamp() + 600,
+                            "VALIDATION_REQUIRED: concurrent request",
+                        )
+                        .unwrap();
+                        crate::modules::quota::BanProbeOutcome::Healthy
+                    })
+                },
+                |_, _, _, _| {
+                    Box::pin(async { Ok((healthy_test_quota(), Some("test-project".to_string()))) })
+                },
+            ),
+        )
+        .await
+        .expect("refresh must not deadlock")
+        .unwrap();
+
+        assert!(quota.is_forbidden);
+        update_account_quota(&account.id, quota).unwrap();
+        let saved = load_account(&account.id).unwrap();
+        assert!(
+            saved.validation_blocked,
+            "older Healthy probe must not clear a concurrent lock"
+        );
+        std::env::remove_var("ABV_DATA_DIR");
+    }
+
+    #[tokio::test]
+    async fn test_stale_healthy_result_cannot_overwrite_same_second_validation_probe() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+        let mut account = create_probe_test_account("probe-same-second");
+        let observed_at = chrono::Utc::now().timestamp();
+
+        let starting_lock_revision = account.system_lock_revision;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            commit_probe_outcome(
+                &mut account,
+                crate::modules::quota::BanProbeOutcome::ValidationRequired(
+                    "VALIDATION_REQUIRED: newer".to_string(),
+                ),
+                observed_at,
+                starting_lock_revision,
+            ),
+        )
+        .await
+        .expect("validation probe commit must not deadlock")
+        .unwrap();
+
+        let starting_lock_revision = account.system_lock_revision;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            commit_probe_outcome(
+                &mut account,
+                crate::modules::quota::BanProbeOutcome::Unknown,
+                observed_at + 1,
+                starting_lock_revision,
+            ),
+        )
+        .await
+        .expect("unknown probe commit must not deadlock")
+        .unwrap();
+        assert_eq!(
+            account.probe_state,
+            Some(crate::models::AccountProbeState::Unknown)
+        );
+
+        let starting_lock_revision = account.system_lock_revision;
+        let stale = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            commit_probe_outcome(
+                &mut account,
+                crate::modules::quota::BanProbeOutcome::Healthy,
+                observed_at,
+                starting_lock_revision,
+            ),
+        )
+        .await
+        .expect("stale probe commit must not deadlock")
+        .unwrap();
+
+        assert!(stale.blocked_quota.is_some());
+        let saved = load_account(&account.id).unwrap();
+        assert!(saved.validation_blocked);
+        assert_eq!(
+            saved.probe_state,
+            Some(crate::models::AccountProbeState::Unknown)
+        );
+        std::env::remove_var("ABV_DATA_DIR");
+    }
+
+    #[tokio::test]
+    async fn test_misflagged_uberproxy_403_free_account_unlocks_on_healthy_batch_probe() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let mut account = create_probe_test_account("free-uberproxy-403");
+        account.proxy_disabled = true;
+        account.manual_proxy_disabled = false;
+        account.proxy_disabled_reason = Some(
+            "Forbidden (403): <!DOCTYPE html><html><head><title>ÜberProxy: Error 403</title></head><body>Sandbox Service Lockdown</body></html>"
+                .to_string(),
+        );
+        let mut locked_q = QuotaData::new();
+        locked_q.is_forbidden = true;
+        locked_q.forbidden_reason = Some(
+            "<!DOCTYPE html><html><head><title>ÜberProxy: Error 403</title></head></html>"
+                .to_string(),
+        );
+        account.quota = Some(locked_q);
+        save_account(&account).unwrap();
+        let mut index = load_account_index().unwrap();
+        index.accounts[0].proxy_disabled = true;
+        save_account_index(&index).unwrap();
+
+        // Batch refresh uses force_probe = false
+        let quota = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fetch_quota_with_retry_ext_with(
+                &mut account,
+                false,
+                |_, _, _, _| Box::pin(async { crate::modules::quota::BanProbeOutcome::Healthy }),
+                |_, _, _, _| {
+                    Box::pin(async { Ok((healthy_test_quota(), Some("aicode-consumers".into()))) })
+                },
+            ),
+        )
+        .await
+        .expect("batch refresh probe must not deadlock")
+        .unwrap();
+
+        assert!(!quota.is_forbidden);
+        update_account_quota(&account.id, quota).unwrap();
+        let saved = load_account(&account.id).unwrap();
+        let saved_index = load_account_index().unwrap();
+        std::env::remove_var("ABV_DATA_DIR");
+
+        assert!(!saved.proxy_disabled);
+        assert!(saved.proxy_disabled_reason.is_none());
+        assert!(!saved.quota.as_ref().unwrap().is_forbidden);
+        assert!(saved.quota.as_ref().unwrap().forbidden_reason.is_none());
+        assert_eq!(
+            saved.probe_state,
+            Some(crate::models::AccountProbeState::Healthy)
+        );
+        assert!(saved.last_ban_probed_at.is_some());
+        assert!(!saved_index.accounts[0].proxy_disabled);
+    }
+
+    #[test]
+    fn test_clear_account_ban_preserves_manual_proxy_disabled() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let account = create_probe_test_account("test-manual-preserve-acc");
+        let acc_id = account.id.as_str();
+
+        toggle_proxy_status(acc_id, false, Some("testing manual off")).unwrap();
+        let manual_off = load_account(acc_id).unwrap();
+        assert!(manual_off.manual_proxy_disabled);
+        assert!(manual_off.proxy_disabled);
+
+        let ban_info = AccountBanInfo {
+            code: "TOS_VIOLATION".to_string(),
+            message: "Terms of Service violation".to_string(),
+            appeal_url: None,
+        };
+        mark_account_banned(acc_id, &ban_info).unwrap();
+        let banned_acc = load_account(acc_id).unwrap();
+        assert!(banned_acc.banned);
+
+        clear_account_ban(acc_id).unwrap();
+        let unbanned_acc = load_account(acc_id).unwrap();
+        std::env::remove_var("ABV_DATA_DIR");
+
+        assert!(!unbanned_acc.banned);
+        assert!(
+            unbanned_acc.manual_proxy_disabled,
+            "manual_proxy_disabled intent must be preserved"
+        );
+        assert!(
+            unbanned_acc.proxy_disabled,
+            "unbanning must not re-enable a manually disabled account"
+        );
     }
 }
 
@@ -1919,11 +2378,20 @@ pub fn delete_account(account_id: &str) -> Result<(), String> {
     let mut index = load_account_index()?;
 
     // Remove from index
+    let deleted_email = index
+        .accounts
+        .iter()
+        .find(|s| s.id == account_id)
+        .map(|s| s.email.clone());
     let original_len = index.accounts.len();
     index.accounts.retain(|s| s.id != account_id);
 
     if index.accounts.len() == original_len {
         return Err(format!("Account ID not found: {}", account_id));
+    }
+
+    if let Some(ref email) = deleted_email {
+        crate::models::OfficialModelCatalog::remove_live_account(email);
     }
 
     // Clear current account if it's being deleted
@@ -1958,6 +2426,14 @@ pub fn delete_accounts(account_ids: &[String]) -> Result<(), String> {
     let accounts_dir = get_accounts_dir()?;
 
     for account_id in account_ids {
+        if let Some(email) = index
+            .accounts
+            .iter()
+            .find(|s| &s.id == account_id)
+            .map(|s| s.email.clone())
+        {
+            crate::models::OfficialModelCatalog::remove_live_account(&email);
+        }
         // Remove from index
         index.accounts.retain(|s| &s.id != account_id);
 
@@ -2248,22 +2724,368 @@ fn format_rate_limit_block_reason(err: &crate::error::AppError) -> String {
     )
 }
 
+fn extract_action_url(reason: &str) -> Option<String> {
+    fn normalize(raw: &str) -> String {
+        raw.replace("\\/", "/")
+            .replace("\\u0026", "&")
+            .replace("\\u003d", "=")
+            .replace("&amp;", "&")
+            .trim()
+            .trim_end_matches(|c: char| matches!(c, ',' | '"' | '\\' | '}' | ']'))
+            .to_string()
+    }
+
+    fn from_value(parsed: &serde_json::Value) -> Option<String> {
+        let error = parsed.get("error").unwrap_or(parsed);
+
+        if let Some(url) = error
+            .get("details")
+            .and_then(|d| d.as_array())
+            .and_then(|arr| {
+                arr.iter().find_map(|item| {
+                    item.get("metadata").and_then(|m| {
+                        m.get("validation_url")
+                            .or_else(|| m.get("appeal_url"))
+                            .and_then(|u| u.as_str())
+                    })
+                })
+            })
+        {
+            return Some(normalize(url));
+        }
+
+        if let Some(url) = error
+            .get("validation_url")
+            .or_else(|| error.get("appeal_url"))
+            .and_then(|u| u.as_str())
+        {
+            return Some(normalize(url));
+        }
+
+        if let Some(url) = error
+            .get("details")
+            .and_then(|d| d.as_array())
+            .and_then(|arr| arr.iter().find_map(|item| item.get("links")))
+            .and_then(|links| links.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("url"))
+            .and_then(|u| u.as_str())
+        {
+            return Some(normalize(url));
+        }
+
+        None
+    }
+
+    let parsed = serde_json::from_str::<serde_json::Value>(reason)
+        .ok()
+        .or_else(|| {
+            let start = reason.find('{')?;
+            let end = reason.rfind('}')?;
+            if end <= start {
+                return None;
+            }
+            serde_json::from_str::<serde_json::Value>(&reason[start..=end]).ok()
+        });
+
+    if let Some(parsed) = parsed {
+        if let Some(url) = from_value(&parsed) {
+            return Some(url);
+        }
+
+        if let Some(inner) = parsed.get("error").and_then(|v| v.as_str()) {
+            if let Ok(inner_parsed) = serde_json::from_str::<serde_json::Value>(inner) {
+                if let Some(url) = from_value(&inner_parsed) {
+                    return Some(url);
+                }
+            }
+        }
+    }
+
+    AccountBanInfo::extract_url_from_text(reason)
+}
+
+fn bump_system_lock_revision(account: &mut Account) {
+    account.system_lock_revision = account.system_lock_revision.saturating_add(1);
+}
+
+fn apply_validation_block(account: &mut Account, reason: &str, observed_at: i64) {
+    let extracted_url = extract_action_url(reason);
+
+    account.validation_blocked = true;
+    account.validation_blocked_until = Some(observed_at + (10 * 60));
+    account.validation_blocked_at = Some(observed_at);
+    account.validation_blocked_reason = Some(reason.to_string());
+    account.probe_state = Some(crate::models::AccountProbeState::ValidationRequired);
+    bump_system_lock_revision(account);
+    account.validation_url = extracted_url;
+
+    account.proxy_disabled = true;
+    let existing_kind =
+        classify_lock_reason(account.proxy_disabled_reason.as_deref().unwrap_or(""));
+    if account.manual_proxy_disabled {
+        account.proxy_disabled_reason = Some("manual".to_string());
+    } else if !matches!(
+        existing_kind,
+        AccountLockKind::HardForbidden | AccountLockKind::Banned
+    ) {
+        account.proxy_disabled_reason = Some("validation_required".to_string());
+    }
+    account.proxy_disabled_at = Some(observed_at);
+
+    if let Some(ref mut q) = account.quota {
+        q.is_forbidden = true;
+        let existing_kind = classify_lock_reason(q.forbidden_reason.as_deref().unwrap_or(""));
+        if !matches!(
+            existing_kind,
+            AccountLockKind::HardForbidden | AccountLockKind::Banned
+        ) {
+            q.forbidden_reason = Some(reason.to_string());
+        }
+    } else {
+        let mut q = QuotaData::new();
+        q.last_updated = observed_at;
+        q.is_forbidden = true;
+        q.forbidden_reason = Some(reason.to_string());
+        account.quota = Some(q);
+    }
+}
+
+fn clear_validation_block_state(account: &mut Account) {
+    account.validation_blocked = false;
+    account.validation_blocked_until = None;
+    account.validation_blocked_at = None;
+    account.validation_blocked_reason = None;
+    account.validation_url = None;
+
+    let is_hard_lock = account.banned
+        || (account.proxy_disabled
+            && account
+                .proxy_disabled_reason
+                .as_deref()
+                .is_some_and(|reason| {
+                    matches!(
+                        classify_lock_reason(reason),
+                        AccountLockKind::Banned | AccountLockKind::HardForbidden
+                    )
+                }))
+        || account.quota.as_ref().is_some_and(|quota| {
+            quota.is_forbidden
+                && quota.forbidden_reason.as_deref().is_some_and(|reason| {
+                    matches!(
+                        classify_lock_reason(reason),
+                        AccountLockKind::Banned | AccountLockKind::HardForbidden
+                    )
+                })
+        });
+
+    if !is_hard_lock {
+        if let Some(ref mut q) = account.quota {
+            q.is_forbidden = false;
+            q.forbidden_reason = None;
+        }
+        if account.proxy_disabled
+            && account
+                .proxy_disabled_reason
+                .as_deref()
+                .is_some_and(|reason| classify_lock_reason(reason) == AccountLockKind::Validation)
+        {
+            if account.manual_proxy_disabled {
+                account.proxy_disabled = true;
+                account.proxy_disabled_reason = Some("manual".to_string());
+            } else {
+                account.proxy_disabled = false;
+                account.proxy_disabled_reason = None;
+                account.proxy_disabled_at = None;
+            }
+        }
+    }
+}
+
+pub fn mark_account_validation_blocked(
+    account_id: &str,
+    block_until: i64,
+    reason: &str,
+) -> Result<(), String> {
+    let _lock = ACCOUNT_INDEX_LOCK
+        .lock()
+        .map_err(|e| format!("failed_to_acquire_lock: {}", e))?;
+
+    let mut account = load_account(account_id)?;
+
+    apply_validation_block(&mut account, reason, chrono::Utc::now().timestamp());
+    account.validation_blocked_until = Some(block_until);
+
+    save_account(&account)?;
+
+    if let Ok(mut index) = load_account_index() {
+        if let Some(summary) = index.accounts.iter_mut().find(|a| a.id == account_id) {
+            summary.proxy_disabled = account.proxy_disabled;
+            let _ = save_account_index(&index);
+        }
+    }
+
+    crate::proxy::server::trigger_account_reload(account_id);
+    crate::modules::log_bridge::emit_accounts_refreshed();
+    Ok(())
+}
+
 fn mark_validation_blocked(account: &mut Account, reason: &str) {
     if account.validation_blocked && account.validation_blocked_reason.as_deref() == Some(reason) {
         return;
     }
 
-    account.validation_blocked = true;
-    account.validation_blocked_reason = Some(reason.to_string());
-    if let Err(e) = save_account(account) {
+    let now = chrono::Utc::now().timestamp();
+    if let Err(e) = mark_account_validation_blocked(&account.id, now + 600, reason) {
         crate::modules::logger::log_warn(&format!(
             "Failed to persist validation_blocked state for {}: {}",
             account.email, e
         ));
+    } else if let Ok(reloaded) = load_account(&account.id) {
+        *account = reloaded;
     }
 }
 
+fn apply_ban_state(account: &mut Account, info: &AccountBanInfo, now: i64) {
+    account.banned = true;
+    account.banned_code = Some(info.code.clone());
+    account.banned_reason = Some(info.message.clone());
+    account.banned_at = Some(now);
+    account.ban_appeal_url = info.appeal_url.clone();
+    bump_system_lock_revision(account);
+
+    account.proxy_disabled = true;
+    account.proxy_disabled_reason = Some(format!("banned: {}", info.code));
+    account.proxy_disabled_at = Some(now);
+
+    if let Some(url) = info.appeal_url.clone() {
+        account.validation_url = Some(url);
+    }
+
+    if let Some(ref mut quota) = account.quota {
+        quota.is_forbidden = true;
+        quota.forbidden_reason = Some(info.message.clone());
+        quota.models.clear();
+        quota.quota_groups = None;
+    } else {
+        account.quota = Some(QuotaData {
+            models: Vec::new(),
+            last_updated: now,
+            subscription_tier: None,
+            is_forbidden: true,
+            forbidden_reason: Some(info.message.clone()),
+            model_forwarding_rules: std::collections::HashMap::new(),
+            quota_groups: None,
+        });
+    }
+}
+
+fn clear_ban_state(account: &mut Account, now: i64) {
+    let previous_appeal_url = account.ban_appeal_url.clone();
+    account.banned = false;
+    account.banned_code = None;
+    account.banned_reason = None;
+    account.banned_at = None;
+    account.ban_appeal_url = None;
+    account.last_ban_probed_at = Some(now);
+    account.probe_state = Some(crate::models::AccountProbeState::Healthy);
+
+    if account.manual_proxy_disabled {
+        account.proxy_disabled = true;
+        account.proxy_disabled_reason = Some("manual".to_string());
+        account.proxy_disabled_at = Some(now);
+    } else if account.proxy_disabled
+        && account
+            .proxy_disabled_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("banned:"))
+    {
+        account.proxy_disabled = false;
+        account.proxy_disabled_reason = None;
+        account.proxy_disabled_at = None;
+    }
+
+    if account.validation_url.is_some() && account.validation_url == previous_appeal_url {
+        account.validation_url = None;
+    }
+    if let Some(ref mut quota) = account.quota {
+        quota.is_forbidden = false;
+        quota.forbidden_reason = None;
+    }
+}
+
+#[allow(dead_code)]
+pub fn mark_account_banned(account_id: &str, info: &AccountBanInfo) -> Result<bool, String> {
+    let _lock = ACCOUNT_INDEX_LOCK
+        .lock()
+        .map_err(|e| format!("failed_to_acquire_lock: {}", e))?;
+
+    let mut account = load_account(account_id)?;
+    let now = chrono::Utc::now().timestamp();
+    let changed = !account.banned
+        || account.banned_code.as_deref() != Some(info.code.as_str())
+        || account.banned_reason.as_deref() != Some(info.message.as_str())
+        || account.ban_appeal_url != info.appeal_url;
+
+    apply_ban_state(&mut account, info, now);
+    account.last_ban_probed_at = Some(now);
+    account.probe_state = Some(crate::models::AccountProbeState::Banned);
+    save_account(&account)?;
+
+    if let Ok(mut index) = load_account_index() {
+        if let Some(summary) = index.accounts.iter_mut().find(|a| a.id == account_id) {
+            summary.proxy_disabled = true;
+            let _ = save_account_index(&index);
+        }
+    }
+
+    crate::proxy::server::trigger_account_reload(account_id);
+    if changed {
+        crate::modules::logger::log_warn(&format!(
+            "🚫 [Ban] Account {} marked as banned: {} - {}",
+            account.email, info.code, info.message
+        ));
+        crate::modules::log_bridge::emit_accounts_refreshed();
+    }
+
+    Ok(changed)
+}
+
+#[allow(dead_code)]
+pub fn clear_account_ban(account_id: &str) -> Result<bool, String> {
+    let _lock = ACCOUNT_INDEX_LOCK
+        .lock()
+        .map_err(|e| format!("failed_to_acquire_lock: {}", e))?;
+
+    let mut account = load_account(account_id)?;
+    if !account.banned {
+        return Ok(false);
+    }
+
+    clear_ban_state(&mut account, chrono::Utc::now().timestamp());
+    save_account(&account)?;
+
+    if let Ok(mut index) = load_account_index() {
+        if let Some(summary) = index.accounts.iter_mut().find(|a| a.id == account_id) {
+            summary.proxy_disabled = account.proxy_disabled;
+            let _ = save_account_index(&index);
+        }
+    }
+
+    crate::proxy::server::trigger_account_reload(account_id);
+    crate::modules::logger::log_info(&format!(
+        "✅ [Ban] Account {} recovered; ban state cleared",
+        account.email
+    ));
+    crate::modules::log_bridge::emit_accounts_refreshed();
+
+    Ok(true)
+}
+
 fn is_model_scoped_forbidden_reason(reason: &str) -> bool {
+    if crate::models::account::is_non_account_403_error(reason) {
+        return false;
+    }
     let lower = reason.to_lowercase();
     if lower.contains("validation_required")
         || lower.contains("challenge")
@@ -2273,24 +3095,345 @@ fn is_model_scoped_forbidden_reason(reason: &str) -> bool {
     {
         return false;
     }
-    crate::models::account::forbidden_model_scope(reason).is_some() || lower.contains("model")
-}
-fn needs_lock_check(account: &Account) -> bool {
-    account.validation_blocked
-        || account.quota.as_ref().is_some_and(|q| q.is_forbidden)
-        || (account.proxy_disabled
-            && account
-                .proxy_disabled_reason
-                .as_deref()
-                .is_some_and(|reason| {
-                    use crate::models::account::*;
-                    matches!(
-                        classify_lock_reason(reason),
-                        AccountLockKind::HardForbidden | AccountLockKind::Validation
-                    ) || is_non_account_403_error(reason)
-                }))
+    forbidden_model_scope(reason).is_some() || lower.contains("model")
 }
 
+/// 是否存在可由数据面推理探针 `Healthy` 解除的账号级 403 锁。
+fn has_non_model_forbidden_lock(account: &Account) -> bool {
+    if account.banned {
+        return false;
+    }
+
+    let mut has_hard_lock = false;
+    let mut has_model_scope = false;
+
+    if account.proxy_disabled {
+        if let Some(reason) = account.proxy_disabled_reason.as_deref() {
+            if classify_lock_reason(reason) == AccountLockKind::HardForbidden
+                || crate::models::account::is_non_account_403_error(reason)
+            {
+                has_hard_lock = true;
+                has_model_scope |= is_model_scoped_forbidden_reason(reason);
+            }
+        }
+    }
+
+    if let Some(quota) = account.quota.as_ref() {
+        if quota.is_forbidden {
+            if let Some(reason) = quota.forbidden_reason.as_deref() {
+                if classify_lock_reason(reason) != AccountLockKind::Validation {
+                    has_hard_lock = true;
+                    has_model_scope |= is_model_scoped_forbidden_reason(reason);
+                }
+            } else {
+                has_hard_lock = true;
+            }
+        }
+    }
+
+    has_hard_lock && !has_model_scope
+}
+
+fn clear_non_model_forbidden_state(account: &mut Account) {
+    if account.banned {
+        return;
+    }
+
+    let had_forbidden = account.quota.as_ref().is_some_and(|q| q.is_forbidden);
+    if account.manual_proxy_disabled {
+        account.proxy_disabled = true;
+        account.proxy_disabled_reason = Some("manual".to_string());
+        account.proxy_disabled_at = Some(chrono::Utc::now().timestamp());
+    } else if account.proxy_disabled
+        && (account
+            .proxy_disabled_reason
+            .as_deref()
+            .is_some_and(|reason| {
+                classify_lock_reason(reason) == AccountLockKind::HardForbidden
+                    || crate::models::account::is_non_account_403_error(reason)
+            })
+            || (account.proxy_disabled_reason.is_none() && had_forbidden))
+    {
+        account.proxy_disabled = false;
+        account.proxy_disabled_reason = None;
+        account.proxy_disabled_at = None;
+    }
+
+    if let Some(quota) = account.quota.as_mut() {
+        if quota.is_forbidden {
+            quota.is_forbidden = false;
+            quota.forbidden_reason = None;
+        }
+    }
+}
+
+fn quota_with_lock(account: &Account, reason: String) -> QuotaData {
+    let mut quota = account.quota.clone().unwrap_or_default();
+    quota.is_forbidden = true;
+    quota.forbidden_reason = Some(reason);
+    quota
+}
+
+fn forbidden_quota_for_validation(account: &Account, reason: &str) -> QuotaData {
+    quota_with_lock(account, reason.to_string())
+}
+
+fn forbidden_quota_for_ban(account: &Account, info: &AccountBanInfo) -> QuotaData {
+    let mut forbidden = QuotaData::new();
+    forbidden.is_forbidden = true;
+    forbidden.forbidden_reason = Some(info.message.clone());
+    forbidden.subscription_tier = account
+        .quota
+        .as_ref()
+        .and_then(|quota| quota.subscription_tier.clone());
+    forbidden
+}
+
+struct ProbeCommit {
+    blocked_quota: Option<QuotaData>,
+}
+
+fn blocked_quota_for_current_lock(account: &Account) -> Option<QuotaData> {
+    if account.banned {
+        let info = account
+            .ban_info()
+            .unwrap_or_else(|| crate::models::AccountBanInfo {
+                code: "BANNED".to_string(),
+                message: "Account remains banned".to_string(),
+                appeal_url: account.ban_appeal_url.clone(),
+            });
+        return Some(forbidden_quota_for_ban(account, &info));
+    }
+    if account.validation_blocked {
+        let reason = account
+            .validation_blocked_reason
+            .clone()
+            .unwrap_or_else(|| "VALIDATION_REQUIRED".to_string());
+        return Some(quota_with_lock(account, reason));
+    }
+    if has_non_model_forbidden_lock(account)
+        || account.quota.as_ref().is_some_and(|q| q.is_forbidden)
+    {
+        let reason = account
+            .quota
+            .as_ref()
+            .and_then(|q| q.forbidden_reason.clone())
+            .or_else(|| account.proxy_disabled_reason.clone())
+            .unwrap_or_else(|| "Forbidden (403)".to_string());
+        return Some(quota_with_lock(account, reason));
+    }
+    None
+}
+
+fn apply_probe_outcome(
+    account: &mut Account,
+    outcome: crate::modules::quota::BanProbeOutcome,
+    observed_at: i64,
+    starting_lock_revision: u64,
+) -> ProbeCommit {
+    match outcome {
+        crate::modules::quota::BanProbeOutcome::Banned(info) => {
+            apply_ban_state(account, &info, observed_at);
+            ProbeCommit {
+                blocked_quota: Some(forbidden_quota_for_ban(account, &info)),
+            }
+        }
+        crate::modules::quota::BanProbeOutcome::ValidationRequired(reason) => {
+            apply_validation_block(account, &reason, observed_at);
+            ProbeCommit {
+                blocked_quota: Some(forbidden_quota_for_validation(account, &reason)),
+            }
+        }
+        crate::modules::quota::BanProbeOutcome::Healthy => {
+            if account.system_lock_revision == starting_lock_revision {
+                let was_locked = account.validation_blocked
+                    || account.banned
+                    || has_non_model_forbidden_lock(account);
+                if account.validation_blocked {
+                    clear_validation_block_state(account);
+                }
+                if account.banned {
+                    clear_ban_state(account, observed_at);
+                }
+                if has_non_model_forbidden_lock(account) {
+                    clear_non_model_forbidden_state(account);
+                }
+                if was_locked {
+                    crate::modules::logger::log_info(&format!(
+                        "✅ [Probe] Account {} recovered from account-level 403/ban/validation lock",
+                        account.email
+                    ));
+                }
+            }
+            ProbeCommit {
+                blocked_quota: blocked_quota_for_current_lock(account),
+            }
+        }
+        crate::modules::quota::BanProbeOutcome::Unknown => {
+            if !account.banned {
+                let legacy_info = account
+                    .proxy_disabled_reason
+                    .as_deref()
+                    .or_else(|| {
+                        account
+                            .quota
+                            .as_ref()
+                            .and_then(|quota| quota.forbidden_reason.as_deref())
+                    })
+                    .filter(|r| !crate::models::account::is_non_account_403_error(r))
+                    .and_then(crate::models::AccountBanInfo::classify_text);
+                if let Some(info) = legacy_info {
+                    apply_ban_state(account, &info, observed_at);
+                }
+            }
+            ProbeCommit {
+                blocked_quota: blocked_quota_for_current_lock(account),
+            }
+        }
+    }
+}
+
+/// 在共享写锁内重读最新账号并一次写入探针结果，避免覆盖并发请求新增的锁。
+async fn commit_probe_outcome(
+    account: &mut Account,
+    outcome: crate::modules::quota::BanProbeOutcome,
+    observed_at: i64,
+    starting_lock_revision: u64,
+) -> Result<ProbeCommit, String> {
+    let account_id = account.id.clone();
+    let (latest, commit) = tokio::task::spawn_blocking(move || {
+        let _lock = ACCOUNT_INDEX_LOCK
+            .lock()
+            .map_err(|e| format!("failed_to_acquire_lock: {}", e))?;
+        let mut latest = load_account(&account_id)?;
+        let incoming_severity = match &outcome {
+            crate::modules::quota::BanProbeOutcome::Banned(_) => 2,
+            crate::modules::quota::BanProbeOutcome::ValidationRequired(_) => 1,
+            crate::modules::quota::BanProbeOutcome::Healthy
+            | crate::modules::quota::BanProbeOutcome::Unknown => 0,
+        };
+        let existing_severity = match latest.probe_state {
+            Some(crate::models::AccountProbeState::Banned) => 2,
+            Some(crate::models::AccountProbeState::ValidationRequired) => 1,
+            Some(crate::models::AccountProbeState::Unknown)
+                if latest.banned && latest.banned_at == Some(observed_at) =>
+            {
+                2
+            }
+            Some(crate::models::AccountProbeState::Unknown)
+                if latest.validation_blocked
+                    && latest.validation_blocked_at == Some(observed_at) =>
+            {
+                1
+            }
+            _ => 0,
+        };
+        let same_second_newer_lock =
+            latest.last_ban_probed_at == Some(observed_at) && existing_severity > incoming_severity;
+        if latest
+            .last_ban_probed_at
+            .is_some_and(|previous| previous > observed_at)
+            || same_second_newer_lock
+        {
+            return Ok::<(Account, ProbeCommit), String>((
+                latest.clone(),
+                ProbeCommit {
+                    blocked_quota: blocked_quota_for_current_lock(&latest),
+                },
+            ));
+        }
+        let observation = match &outcome {
+            crate::modules::quota::BanProbeOutcome::Healthy => {
+                crate::models::AccountProbeState::Healthy
+            }
+            crate::modules::quota::BanProbeOutcome::ValidationRequired(_) => {
+                crate::models::AccountProbeState::ValidationRequired
+            }
+            crate::modules::quota::BanProbeOutcome::Banned(_) => {
+                crate::models::AccountProbeState::Banned
+            }
+            crate::modules::quota::BanProbeOutcome::Unknown => {
+                crate::models::AccountProbeState::Unknown
+            }
+        };
+        if observation == crate::models::AccountProbeState::Unknown {
+            // 网络错误和不明确的响应不消耗探针冷却期。
+            latest.probe_state = Some(observation);
+        } else {
+            latest.merge_probe_observation(observed_at, observation);
+        }
+        let commit = apply_probe_outcome(&mut latest, outcome, observed_at, starting_lock_revision);
+        save_account(&latest)?;
+        if let Ok(mut index) = load_account_index() {
+            if let Some(summary) = index.accounts.iter_mut().find(|a| a.id == latest.id) {
+                summary.proxy_disabled = latest.proxy_disabled;
+                summary.disabled = latest.disabled;
+                let _ = save_account_index(&index);
+            }
+        }
+        Ok::<(Account, ProbeCommit), String>((latest, commit))
+    })
+    .await
+    .map_err(|e| format!("probe commit task panicked: {}", e))??;
+
+    *account = latest;
+    crate::proxy::server::trigger_account_reload(&account.id);
+    crate::modules::log_bridge::emit_accounts_refreshed();
+    Ok(commit)
+}
+
+/// 对验证锁账号执行一次权威数据面重探，并在真实账号文件上合并结果。
+#[allow(dead_code)]
+pub async fn probe_validation_recovery(account_id: &str) -> Result<bool, String> {
+    let observed_at = chrono::Utc::now().timestamp();
+    probe_validation_recovery_at(account_id, observed_at).await
+}
+
+#[allow(dead_code)]
+async fn probe_validation_recovery_at(account_id: &str, observed_at: i64) -> Result<bool, String> {
+    let mut account = load_account(account_id)?;
+    if !account.validation_blocked {
+        return Ok(blocked_quota_for_current_lock(&account).is_none());
+    }
+    let outcome = crate::modules::quota::probe_account_ban(
+        &account.token.access_token,
+        account.token.project_id.as_deref(),
+        Some(account_id),
+        Some(&account.email),
+    )
+    .await;
+    let starting_lock_revision = account.system_lock_revision;
+    let commit =
+        commit_probe_outcome(&mut account, outcome, observed_at, starting_lock_revision).await?;
+    Ok(commit.blocked_quota.is_none())
+}
+
+#[cfg(test)]
+async fn probe_validation_recovery_with<F, Fut>(
+    account_id: &str,
+    observed_at: i64,
+    mut probe: F,
+) -> Result<bool, String>
+where
+    F: FnMut(&str, Option<&str>) -> Fut,
+    Fut: std::future::Future<Output = crate::modules::quota::BanProbeOutcome>,
+{
+    let mut account = load_account(account_id)?;
+    if !account.validation_blocked {
+        return Ok(blocked_quota_for_current_lock(&account).is_none());
+    }
+    let outcome = probe(
+        &account.token.access_token,
+        account.token.project_id.as_deref(),
+    )
+    .await;
+    let starting_lock_revision = account.system_lock_revision;
+    let commit =
+        commit_probe_outcome(&mut account, outcome, observed_at, starting_lock_revision).await?;
+    Ok(commit.blocked_quota.is_none())
+}
+
+#[cfg(test)]
 fn same_lock_state(current: &Account, before: &Account) -> bool {
     let snapshot = |account: &Account| {
         account
@@ -2299,6 +3442,7 @@ fn same_lock_state(current: &Account, before: &Account) -> bool {
             .map(|q| (q.forbidden_reason.clone(), q.is_forbidden, q.last_updated))
     };
     !current.disabled
+        && current.system_lock_revision == before.system_lock_revision
         && current.manual_proxy_disabled == before.manual_proxy_disabled
         && current.proxy_disabled == before.proxy_disabled
         && current.proxy_disabled_at == before.proxy_disabled_at
@@ -2308,61 +3452,6 @@ fn same_lock_state(current: &Account, before: &Account) -> bool {
         && current.validation_blocked_reason == before.validation_blocked_reason
         && current.validation_url == before.validation_url
         && snapshot(current) == snapshot(before)
-}
-
-fn commit_healthy_probe(before: &Account) -> Result<bool, String> {
-    let _guard = lock_account_file_updates()?;
-    let mut current = load_account(&before.id)?;
-    if !same_lock_state(&current, before) {
-        return Ok(false);
-    }
-    recover_after_quota_success(&mut current);
-    save_account(&current)?;
-    Ok(true)
-}
-
-// Only a successful inference probe can clear account-level locks. Re-read under
-// the writer lock after the network call so concurrent user changes survive.
-async fn finish_quota_refresh(account: &Account, mut fresh: QuotaData) -> QuotaData {
-    if fresh.is_forbidden || account.disabled || !needs_lock_check(account) {
-        return fresh;
-    }
-    let reasons = [
-        account.proxy_disabled_reason.as_deref(),
-        account
-            .quota
-            .as_ref()
-            .and_then(|q| q.forbidden_reason.as_deref()),
-    ];
-    let scoped = reasons
-        .into_iter()
-        .flatten()
-        .filter(|reason| !crate::models::account::is_non_account_403_error(reason))
-        .any(is_model_scoped_forbidden_reason);
-    let healthy = !scoped
-        && crate::modules::quota::probe_account_ban(
-            &account.token.access_token,
-            account.token.project_id.as_deref(),
-            Some(&account.id),
-            &fresh,
-        )
-        .await;
-    if healthy {
-        match commit_healthy_probe(account) {
-            Ok(true) => return fresh,
-            Ok(false) => {}
-            Err(error) => {
-                crate::modules::logger::log_warn(&format!("Failed to apply account probe: {error}"))
-            }
-        }
-    }
-    fresh.is_forbidden = true;
-    fresh.forbidden_reason = account
-        .quota
-        .as_ref()
-        .and_then(|q| q.forbidden_reason.clone())
-        .or_else(|| account.proxy_disabled_reason.clone());
-    fresh
 }
 
 /// Get device profile info: current storage.json + account bound profile
@@ -2732,57 +3821,24 @@ pub fn detect_active_clients_status() -> Result<crate::models::ActiveClientsStat
     Ok(status)
 }
 
+#[cfg(test)]
 fn recover_after_quota_success(account: &mut Account) {
-    use crate::models::account::{classify_lock_reason, AccountLockKind};
     if account.disabled {
         return;
     }
-    let had_forbidden = account.quota.as_ref().is_some_and(|q| q.is_forbidden);
-    let had_validation = account.validation_blocked
-        || account.validation_blocked_until.is_some()
-        || account.validation_blocked_reason.is_some()
-        || account.validation_url.is_some();
-    let proxy_reason_is_clearable =
-        account
-            .proxy_disabled_reason
-            .as_deref()
-            .is_some_and(|reason| {
-                matches!(
-                    classify_lock_reason(reason),
-                    AccountLockKind::HardForbidden | AccountLockKind::Validation
-                ) || crate::models::account::is_non_account_403_error(reason)
-            });
-    let had_clearable_proxy_lock = account.proxy_disabled
-        && !account.manual_proxy_disabled
-        && (proxy_reason_is_clearable
-            || (account.proxy_disabled_reason.is_none() && (had_forbidden || had_validation)));
-
-    if let Some(q) = account.quota.as_mut() {
-        q.is_forbidden = false;
-        q.forbidden_reason = None;
-    }
-    account.validation_blocked = false;
-    account.validation_blocked_until = None;
-    account.validation_blocked_reason = None;
-    account.validation_url = None;
-    if had_clearable_proxy_lock {
-        account.proxy_disabled = false;
-        account.proxy_disabled_at = None;
-        account.proxy_disabled_reason = None;
-    }
+    let starting_rev = account.system_lock_revision;
+    let _ = apply_probe_outcome(
+        account,
+        crate::modules::quota::BanProbeOutcome::Healthy,
+        chrono::Utc::now().timestamp(),
+        starting_rev,
+    );
 }
 
 /// Update account quota
 pub fn update_account_quota(account_id: &str, quota: QuotaData) -> Result<(), String> {
     let _account_write = lock_account_file_updates()?;
     let mut account = load_account(account_id)?;
-    let mut quota = quota;
-    if let Some(previous) = account.quota.as_ref().filter(|q| q.is_forbidden) {
-        if !quota.is_forbidden {
-            quota.is_forbidden = true;
-            quota.forbidden_reason = previous.forbidden_reason.clone();
-        }
-    }
     account.update_quota(quota);
 
     // --- Quota protection logic start ---
@@ -2960,6 +4016,43 @@ pub fn mark_account_forbidden(account_id: &str, reason: &str) -> Result<(), Stri
         .map_err(|e| format!("failed_to_acquire_lock: {}", e))?;
 
     let mut account = load_account(account_id)?;
+    let now = chrono::Utc::now().timestamp();
+
+    if account.banned {
+        return Ok(());
+    }
+
+    if let Some(info) = AccountBanInfo::classify_text(reason) {
+        apply_ban_state(&mut account, &info, now);
+        save_account(&account)?;
+        if let Ok(mut index) = load_account_index() {
+            if let Some(summary) = index.accounts.iter_mut().find(|a| a.id == account_id) {
+                summary.proxy_disabled = true;
+                let _ = save_account_index(&index);
+            }
+        }
+        crate::proxy::server::trigger_account_reload(account_id);
+        crate::modules::log_bridge::emit_accounts_refreshed();
+        return Ok(());
+    }
+
+    if classify_lock_reason(reason) == AccountLockKind::Validation {
+        apply_validation_block(&mut account, reason, now);
+        save_account(&account)?;
+        if let Ok(mut index) = load_account_index() {
+            if let Some(summary) = index.accounts.iter_mut().find(|a| a.id == account_id) {
+                summary.proxy_disabled = true;
+                let _ = save_account_index(&index);
+            }
+        }
+        crate::proxy::server::trigger_account_reload(account_id);
+        crate::modules::log_bridge::emit_accounts_refreshed();
+        return Ok(());
+    }
+
+    if let Some(url) = extract_action_url(reason) {
+        account.validation_url = Some(url);
+    }
 
     // 1. Update quota status
     if let Some(ref mut q) = account.quota {
@@ -2968,7 +4061,7 @@ pub fn mark_account_forbidden(account_id: &str, reason: &str) -> Result<(), Stri
     } else {
         account.quota = Some(crate::models::QuotaData {
             models: Vec::new(),
-            last_updated: chrono::Utc::now().timestamp(),
+            last_updated: now,
             subscription_tier: None,
             is_forbidden: true,
             forbidden_reason: Some(reason.to_string()),
@@ -2977,12 +4070,20 @@ pub fn mark_account_forbidden(account_id: &str, reason: &str) -> Result<(), Stri
         });
     }
 
-    // 2. Disable proxy for this account
+    // 2. Disable proxy for this account and invalidate pre-lock probe cooldown
     if !account.manual_proxy_disabled {
         account.proxy_disabled = true;
-        account.proxy_disabled_reason = Some(format!("Forbidden (403): {}", reason));
-        account.proxy_disabled_at = Some(chrono::Utc::now().timestamp());
+        let formatted_reason = if reason.starts_with("Forbidden (403):") {
+            reason.to_string()
+        } else {
+            format!("Forbidden (403): {}", reason)
+        };
+        account.proxy_disabled_reason = Some(formatted_reason);
+        account.proxy_disabled_at = Some(now);
     }
+    account.last_ban_probed_at = None;
+    account.probe_state = None;
+    bump_system_lock_revision(&mut account);
 
     save_account(&account)?;
 
@@ -2993,6 +4094,7 @@ pub fn mark_account_forbidden(account_id: &str, reason: &str) -> Result<(), Stri
         save_account_index(&index)?;
     }
 
+    crate::proxy::server::trigger_account_reload(account_id);
     // 4. Notify frontend to refresh account list
     crate::modules::log_bridge::emit_accounts_refreshed();
 
@@ -3034,8 +4136,79 @@ pub fn export_accounts() -> Result<Vec<(String, String)>, String> {
     Ok(exports)
 }
 
+type ProbeFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = crate::modules::quota::BanProbeOutcome> + Send>,
+>;
+type QuotaFuture = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = crate::error::AppResult<(QuotaData, Option<String>)>>
+            + Send,
+    >,
+>;
+
+fn probe_transport(
+    access_token: String,
+    project_id: Option<String>,
+    account_id: Option<String>,
+    email: Option<String>,
+) -> ProbeFuture {
+    Box::pin(async move {
+        crate::modules::quota::probe_account_ban(
+            &access_token,
+            project_id.as_deref(),
+            account_id.as_deref(),
+            email.as_deref(),
+        )
+        .await
+    })
+}
+
+fn quota_transport(
+    access_token: String,
+    email: String,
+    project_id: Option<String>,
+    account_id: Option<String>,
+) -> QuotaFuture {
+    Box::pin(async move {
+        modules::fetch_quota_with_cache(
+            &access_token,
+            &email,
+            project_id.as_deref(),
+            account_id.as_deref(),
+        )
+        .await
+    })
+}
+
 /// Quota query with retry (moved from commands to modules for reuse)
 pub async fn fetch_quota_with_retry(account: &mut Account) -> crate::error::AppResult<QuotaData> {
+    fetch_quota_with_retry_ext(account, false).await
+}
+
+/// 强制进行权威数据面封禁探针的配额刷新（供单账号手动刷新等显式用户意图使用）
+pub async fn fetch_quota_with_retry_forced(
+    account: &mut Account,
+) -> crate::error::AppResult<QuotaData> {
+    fetch_quota_with_retry_ext(account, true).await
+}
+
+pub async fn fetch_quota_with_retry_ext(
+    account: &mut Account,
+    force_probe: bool,
+) -> crate::error::AppResult<QuotaData> {
+    fetch_quota_with_retry_ext_with(account, force_probe, probe_transport, quota_transport).await
+}
+
+async fn fetch_quota_with_retry_ext_with<P, FQ>(
+    account: &mut Account,
+    force_probe: bool,
+    mut probe: P,
+    mut fetch_quota: FQ,
+) -> crate::error::AppResult<QuotaData>
+where
+    P: FnMut(String, Option<String>, Option<String>, Option<String>) -> ProbeFuture,
+    FQ: FnMut(String, String, Option<String>, Option<String>) -> QuotaFuture,
+{
     use crate::error::AppError;
     use crate::modules::oauth;
 
@@ -3062,9 +4235,8 @@ pub async fn fetch_quota_with_retry(account: &mut Account) -> crate::error::AppR
         modules::logger::log_info(&format!("Time-based Token refresh: {}", account.email));
         account.token = token.clone();
 
-        // Get display name (incidental to Token refresh)
         let name = if account.name.is_none()
-            || account.name.as_ref().map_or(false, |n| n.trim().is_empty())
+            || account.name.as_ref().is_some_and(|n| n.trim().is_empty())
         {
             match oauth::get_user_info(&token.access_token, Some(&account.id)).await {
                 Ok(user_info) => user_info.get_display_name(),
@@ -3079,12 +4251,11 @@ pub async fn fetch_quota_with_retry(account: &mut Account) -> crate::error::AppR
     }
 
     // 0. Supplement display name (if missing or upper step failed)
-    if account.name.is_none() || account.name.as_ref().map_or(false, |n| n.trim().is_empty()) {
+    if account.name.is_none() || account.name.as_ref().is_some_and(|n| n.trim().is_empty()) {
         modules::logger::log_info(&format!(
             "Account {} missing display name, attempting to fetch...",
             account.email
         ));
-        // Use updated token
         match oauth::get_user_info(&account.token.access_token, Some(&account.id)).await {
             Ok(user_info) => {
                 let display_name = user_info.get_display_name();
@@ -3093,7 +4264,6 @@ pub async fn fetch_quota_with_retry(account: &mut Account) -> crate::error::AppR
                     display_name
                 ));
                 account.name = display_name.clone();
-                // Save immediately
                 if let Err(e) =
                     upsert_account(account.email.clone(), display_name, account.token.clone())
                 {
@@ -3106,17 +4276,74 @@ pub async fn fetch_quota_with_retry(account: &mut Account) -> crate::error::AppR
         }
     }
 
-    // 2. Attempt query (pass cached project_id if available to avoid unnecessary loadCodeAssist)
-    let result: crate::error::AppResult<(QuotaData, Option<String>)> =
-        modules::fetch_quota_with_cache(
-            &account.token.access_token,
-            &account.email,
-            account.token.project_id.as_deref(),
-            Some(&account.id),
+    // 1.4 为数据面探针补齐 project 上下文（控制面 loadCodeAssist 不作为解封依据）
+    let probe_project_id = match account
+        .token
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|pid| !pid.is_empty())
+    {
+        Some(pid) => Some(pid.to_string()),
+        None => {
+            crate::modules::quota::resolve_project_id(
+                &account.token.access_token,
+                &account.email,
+                Some(&account.id),
+            )
+            .await
+        }
+    };
+
+    // 1.5 数据面权威封禁/恢复探针（移植上游智能冷却与锁优先级）
+    let now = chrono::Utc::now().timestamp();
+    let should_probe = if force_probe {
+        true
+    } else if account.banned {
+        account
+            .last_ban_probed_at
+            .map_or(true, |ts| now.saturating_sub(ts) >= 3600)
+    } else if has_non_model_forbidden_lock(account) {
+        account.probe_state == Some(crate::models::AccountProbeState::Healthy)
+            || account
+                .last_ban_probed_at
+                .map_or(true, |ts| now.saturating_sub(ts) >= 21600)
+    } else if account.validation_blocked {
+        account.is_validation_reprobe_due(now)
+    } else {
+        account
+            .last_ban_probed_at
+            .map_or(true, |ts| now.saturating_sub(ts) >= 21600)
+    };
+
+    if should_probe {
+        let starting_lock_revision = account.system_lock_revision;
+        let outcome = probe(
+            account.token.access_token.clone(),
+            probe_project_id.clone(),
+            Some(account.id.clone()),
+            Some(account.email.clone()),
         )
         .await;
+        let commit = commit_probe_outcome(account, outcome, now, starting_lock_revision)
+            .await
+            .map_err(AppError::Account)?;
+        if let Some(quota) = commit.blocked_quota {
+            return Ok(quota);
+        }
+    } else if let Some(blocked) = blocked_quota_for_current_lock(account) {
+        return Ok(blocked);
+    }
 
-    // Capture potentially updated project_id and save
+    // 2. 仅在探针未判定封禁或验证阻断后拉取配额
+    let result: crate::error::AppResult<(QuotaData, Option<String>)> = fetch_quota(
+        account.token.access_token.clone(),
+        account.email.clone(),
+        probe_project_id.clone(),
+        Some(account.id.clone()),
+    )
+    .await;
+
     if let Ok((ref _q, ref project_id)) = result {
         if project_id.is_some() && *project_id != account.token.project_id {
             modules::logger::log_info(&format!(
@@ -3143,7 +4370,6 @@ pub async fn fetch_quota_with_retry(account: &mut Account) -> crate::error::AppR
                     account.email
                 ));
 
-                // Force refresh
                 let token_res = match oauth::refresh_access_token_with_client(
                     &account.token.refresh_token,
                     Some(&account.id),
@@ -3173,8 +4399,8 @@ pub async fn fetch_quota_with_retry(account: &mut Account) -> crate::error::AppR
                     account.token.refresh_token.clone(),
                     token_res.expires_in,
                     account.token.email.clone(),
-                    account.token.project_id.clone(), // Keep original project_id
-                    None,                             // Add None as session_id
+                    account.token.project_id.clone(),
+                    None,
                     account.token.is_gcp_tos,
                     token_res.id_token.clone(),
                 )
@@ -3185,9 +4411,8 @@ pub async fn fetch_quota_with_retry(account: &mut Account) -> crate::error::AppR
                         .or_else(|| account.token.oauth_client_key.clone()),
                 );
 
-                // Re-fetch display name
                 let name = if account.name.is_none()
-                    || account.name.as_ref().map_or(false, |n| n.trim().is_empty())
+                    || account.name.as_ref().is_some_and(|n| n.trim().is_empty())
                 {
                     match oauth::get_user_info(&token_res.access_token, Some(&account.id)).await {
                         Ok(user_info) => user_info.get_display_name(),
@@ -3202,17 +4427,15 @@ pub async fn fetch_quota_with_retry(account: &mut Account) -> crate::error::AppR
                 upsert_account(account.email.clone(), name, new_token.clone())
                     .map_err(AppError::Account)?;
 
-                // Retry query (pass cached project_id if available)
                 let retry_result: crate::error::AppResult<(QuotaData, Option<String>)> =
-                    modules::fetch_quota_with_cache(
-                        &new_token.access_token,
-                        &account.email,
-                        account.token.project_id.as_deref(),
-                        Some(&account.id),
+                    fetch_quota(
+                        new_token.access_token.clone(),
+                        account.email.clone(),
+                        account.token.project_id.clone(),
+                        Some(account.id.clone()),
                     )
                     .await;
 
-                // Also handle project_id saving during retry
                 if let Ok((ref _q, ref project_id)) = retry_result {
                     if project_id.is_some() && *project_id != account.token.project_id {
                         modules::logger::log_info(&format!(
@@ -3233,6 +4456,8 @@ pub async fn fetch_quota_with_retry(account: &mut Account) -> crate::error::AppR
                         if code == 403 {
                             let mut q = QuotaData::new();
                             q.is_forbidden = true;
+                            q.forbidden_reason =
+                                Some("Forbidden (403): Quota query denied".to_string());
                             return Ok(q);
                         }
                     }
@@ -3240,7 +4465,7 @@ pub async fn fetch_quota_with_retry(account: &mut Account) -> crate::error::AppR
 
                 match retry_result {
                     Ok((q, _)) => {
-                        return Ok(finish_quota_refresh(account, q).await);
+                        return Ok(q);
                     }
                     Err(e) => {
                         if is_validation_required_error(&e) {
@@ -3261,9 +4486,8 @@ pub async fn fetch_quota_with_retry(account: &mut Account) -> crate::error::AppR
         }
     }
 
-    // fetch_quota already handles 403, with additional local fallback/validation handling.
     match result {
-        Ok((q, _)) => Ok(finish_quota_refresh(account, q).await),
+        Ok((q, _)) => Ok(q),
         Err(e) => {
             if is_validation_required_error(&e) {
                 mark_validation_blocked(account, &e.to_string());
