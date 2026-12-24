@@ -10,7 +10,7 @@
       "reason": "major upgrade of a build toolchain package needing migration work and a frontend build check; not now"
     },
     "typescript": {
-      "deferredLatest": "7.0.2",
+      "deferredLatest": "7.1.2",
       "reason": "major upgrade of a build toolchain package needing migration work and a frontend build check; not now"
     },
     "aes-gcm": {
@@ -38,24 +38,24 @@
       "reason": "major-series (0.x minor or 1.x) upgrade of a runtime crate needing API migration and a full Tauri build; not now"
     },
     "rand": {
-      "deferredLatest": "0.10.3",
-      "reason": "major-series (0.x minor or 1.x) upgrade of a runtime crate needing API migration and a full Tauri build; not now"
+      "deferredLatest": "0.10.5",
+      "reason": "major-series (0.x minor) upgrade of a runtime crate that generates identifiers and secrets; needs API migration and the whole lib suite; not now"
     },
     "reqwest": {
       "deferredLatest": "0.13.5",
       "reason": "major-series (0.x minor or 1.x) upgrade of a runtime crate needing API migration and a full Tauri build; not now"
     },
     "rusqlite": {
-      "deferredLatest": "0.42.0",
-      "reason": "reviewed 2026-11-11: 0.42.0 is a 0.x minor released 2026-11-11 that bumps the bundled SQLite to 3.54.1 and SQLCipher to 4.20.0 and adds RawValue, and the fork's ~10 modules (db, proxy_db, token_stats, security_db, user_token_db, ...) run on the 0.41 fallible_uint u64 behavior. The bundled-engine bump changes database runtime, and this host cannot compile the crate (no cmake/MSVC), so raise it in a CI-built branch with the database test suite rather than blind"
+      "deferredLatest": "0.44.0",
+      "reason": "major-series (0.x minor) upgrade that also moves the bundled SQLite; needs a migration check against existing user databases; not now"
     },
     "sha2": {
-      "deferredLatest": "0.11.1",
+      "deferredLatest": "0.11.3",
       "reason": "v0.11 moves to digest 0.11 and declares Rust 1.88/edition 2024; this fork uses Sha256 for crypto, cache, session, schema, and thinking-store identifiers. Recheck with a coordinated Cargo update, hash-stability fixtures, and a Windows Tauri build rather than changing persistent/runtime hash behavior unchecked"
     },
     "socket2": {
-      "deferredLatest": "0.6.5",
-      "reason": "major-series (0.x minor or 1.x) upgrade of a runtime crate needing API migration and a full Tauri build; not now"
+      "deferredLatest": "0.6.7",
+      "reason": "major-series (0.x minor) upgrade of the crate that sets proxy listener options; needs a Windows socket check; not now"
     },
     "tower": {
       "deferredLatest": "0.5.3",
@@ -66,8 +66,8 @@
       "reason": "major-series (0.x minor or 1.x) upgrade of a runtime crate needing API migration and a full Tauri build; not now"
     },
     "windows": {
-      "deferredLatest": "0.62.2",
-      "reason": "v0.62 remains a 0.x minor major-series change for direct Windows shortcut/COM bindings; recheck with the Windows shortcut test and a signed-or-debug Windows Tauri build"
+      "deferredLatest": "0.101.0",
+      "reason": "v0.101 is still a 0.x minor major-series change for direct Windows shortcut/COM bindings; recheck with the Windows shortcut test and a signed-or-debug Windows Tauri build"
     },
     "docker/build-push-action": {
       "deferredLatest": "7.4.0",
@@ -84,6 +84,10 @@
     "parking_lot": {
       "deferredLatest": "0.13.0",
       "reason": "0.x minor is a major-series change for a runtime locking crate used across proxy/token state; recheck with a full Windows Tauri build and the lock-using tests, which this host cannot run locally (no MSVC linker)"
+    },
+    "framer-motion": {
+      "deferredLatest": "15.0.3",
+      "reason": "major upgrade of a frontend runtime library needing animation and UI checks; not now"
     }
   }
 }
