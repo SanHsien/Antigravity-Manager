@@ -2,10 +2,11 @@
   "repo": "https://github.com/lbjlaq/Antigravity-Manager.git",
   "branch": "main",
   "track": "release",
-  "reviewed_release": "v5.0.7",
-  "reviewed_through": "811ab836aed13981466039b0403707dde0186d0c",
-  "reviewed_date": "2026-12-19",
-  "reviewed_pr_through": 4347,
-  "reviewed_issue_through": 4346,
+  "ticket_cutoff": "release",
+  "reviewed_release": "v5.0.8",
+  "reviewed_through": "0d7ccaf62dbc1e252640c4041af422ad00aecb38",
+  "reviewed_date": "2026-12-25",
+  "reviewed_pr_through": 4359,
+  "reviewed_issue_through": 4361,
   "decision_log": "REVIEW.md"
 }

@@ -361,6 +361,14 @@ mod tests {
     }
 
     #[test]
+    fn unit_tests_never_fall_back_to_the_real_home() {
+        let real_home = dirs::home_dir().expect("home");
+        let data_dir = default_data_dir().expect("default data dir");
+        assert_ne!(data_dir, real_home.join(DATA_DIR));
+        assert_eq!(data_dir.parent(), Some(data_home_dir().unwrap().as_path()));
+    }
+
+    #[test]
     fn test_migrate_data_dir_rename_and_copy() {
         let _guard = TEST_MUTEX.lock().unwrap();
 
@@ -485,6 +493,19 @@ mod tests {
         let index = result.unwrap();
         assert!(index.accounts.is_empty());
         println!("NUL prefix case: successfully loaded index after sanitization");
+    }
+
+    #[test]
+    fn test_sanitize_index_content_strips_mixed_prefix() {
+        let json = r#"{"version":"2.0"}"#;
+        for prefix in ["\0\u{feff}\r\n\0", "\u{feff}\0\0", "\0\0", "\u{feff}", ""] {
+            let content = format!("{prefix}{json}");
+            assert_eq!(
+                sanitize_index_content(content.as_bytes()),
+                json,
+                "{prefix:?}"
+            );
+        }
     }
 
     #[test]
@@ -1461,13 +1482,33 @@ fn location_pointer_path() -> Result<PathBuf, String> {
             return Ok(normalize_data_dir_path(trimmed));
         }
     }
-    let home = dirs::home_dir().ok_or("failed_to_get_home_dir")?;
-    Ok(home.join(LOCATION_POINTER_FILE))
+    Ok(data_home_dir()?.join(LOCATION_POINTER_FILE))
+}
+
+/// Home folder that holds the default data dir and the location pointer.
+#[cfg(not(test))]
+fn data_home_dir() -> Result<PathBuf, String> {
+    dirs::home_dir().ok_or_else(|| "failed_to_get_home_dir".to_string())
+}
+
+/// Unit tests get a throwaway home. Many tests end with `remove_var("ABV_DATA_DIR")`, so every
+/// later test that opens a database used to land in the developer's real `~/.antigravity_tools`
+/// and wrote test tokens there and emptied the IP blacklist and whitelist.
+#[cfg(test)]
+fn data_home_dir() -> Result<PathBuf, String> {
+    static TEST_HOME: OnceLock<PathBuf> = OnceLock::new();
+    let home = TEST_HOME.get_or_init(|| {
+        std::env::temp_dir().join(format!(
+            "antigravity-tools-test-home-{}",
+            uuid::Uuid::new_v4()
+        ))
+    });
+    ensure_dir(home)?;
+    Ok(home.clone())
 }
 
 fn default_data_dir() -> Result<PathBuf, String> {
-    let home = dirs::home_dir().ok_or("failed_to_get_home_dir")?;
-    Ok(home.join(DATA_DIR))
+    Ok(data_home_dir()?.join(DATA_DIR))
 }
 
 fn ensure_dir(path: &Path) -> Result<(), String> {
@@ -2121,24 +2162,12 @@ pub fn load_account_index() -> Result<AccountIndex, String> {
     load_account_index_in_dir(&data_dir)
 }
 
-/// Sanitize index file content by stripping BOM and leading NUL bytes
+/// Strip only leading padding: NULs and BOMs can occur in either order (upstream #3055).
+/// A missed prefix triggers index rebuilding and can discard the active selection.
 fn sanitize_index_content(raw: &[u8]) -> String {
-    // Skip UTF-8 BOM if present
-    let without_bom = if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        &raw[3..]
-    } else {
-        raw
-    };
-
-    // Skip leading NUL bytes
-    let without_nul = without_bom
-        .iter()
-        .skip_while(|&&b| b == 0x00)
-        .copied()
-        .collect::<Vec<u8>>();
-
-    // Convert to string (lossy - invalid UTF-8 sequences become replacement chars)
-    String::from_utf8_lossy(&without_nul).into_owned()
+    String::from_utf8_lossy(raw)
+        .trim_start_matches(['\0', '\u{feff}', ' ', '\t', '\r', '\n'])
+        .to_owned()
 }
 
 /// Best-effort save of recovered index without deadlocking

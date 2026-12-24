@@ -47,6 +47,15 @@ pub struct ProxyPoolManager {
     round_robin_index: Arc<AtomicUsize>,
 }
 
+/// `url::Url` returns percent-encoded credentials; Basic auth needs the decoded form,
+/// or a password containing @, :, / or # always fails with HTTP 407.
+fn decode_url_credential(s: &str) -> String {
+    percent_encoding::percent_decode_str(s)
+        .decode_utf8()
+        .map(|d| d.into_owned())
+        .unwrap_or_else(|_| s.to_string())
+}
+
 impl ProxyPoolManager {
     pub fn new(config: Arc<RwLock<ProxyPoolConfig>>) -> Self {
         // 从配置中加载已保存的绑定关系
@@ -352,11 +361,11 @@ impl ProxyPoolManager {
         let (clean_url, parsed_auth) = match url::Url::parse(&raw_url) {
             Ok(mut u) => {
                 let user = if !u.username().is_empty() {
-                    Some(u.username().to_string())
+                    Some(decode_url_credential(u.username()))
                 } else {
                     None
                 };
-                let pass = u.password().map(|p| p.to_string());
+                let pass = u.password().map(decode_url_credential);
 
                 // 清理 URL 中的凭据以防特定底层库解析异常
                 let _ = u.set_username("");
@@ -765,6 +774,15 @@ mod tests {
         let res = pool.build_proxy_config(&entry);
         assert!(res.is_ok());
         assert_eq!(res.unwrap().entry_id, "p2");
+    }
+
+    #[test]
+    fn test_decode_url_credential() {
+        let u = url::Url::parse("http://us%65r:p%40ss%3Aword@127.0.0.1:10080").unwrap();
+        assert_eq!(decode_url_credential(u.username()), "user");
+        assert_eq!(decode_url_credential(u.password().unwrap()), "p@ss:word");
+        // Not valid UTF-8 once decoded: keep the original text.
+        assert_eq!(decode_url_credential("%FF"), "%FF");
     }
 
     #[tokio::test]
