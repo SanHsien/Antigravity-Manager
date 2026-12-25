@@ -455,7 +455,11 @@ pub async fn fetch_quota_with_cache(
                 let quota_groups =
                     fetch_quota_summary(access_token, email, project_id.as_deref(), account_id)
                         .await;
-                let quota_groups = crate::modules::local_quota::complete(quota_groups, email).await;
+                let mut quota_groups =
+                    crate::modules::local_quota::complete(quota_groups, email).await;
+                if let Some(groups) = quota_groups.as_mut() {
+                    drop_unusable_third_party(groups, &quota_data.models);
+                }
 
                 // [FIX #3426] Fuse real bucket quotas into models so UI doesn't show fake 100%
                 if let Some(ref groups) = quota_groups {
@@ -1049,9 +1053,55 @@ fn quota_after_final_403(
     Ok(quota)
 }
 
+/// The cloud reports a full "Claude and GPT models" group for free accounts too, although they
+/// are offered no such model. An empty model list says nothing, so the groups are kept then.
+fn drop_unusable_third_party(
+    groups: &mut Vec<crate::models::quota::QuotaGroup>,
+    models: &[crate::models::quota::ModelQuota],
+) {
+    let offered = models.iter().any(|m| {
+        let name = m.name.to_lowercase();
+        name.starts_with("claude") || name.starts_with("gpt")
+    });
+    if models.is_empty() || offered {
+        return;
+    }
+    groups.retain(|g| {
+        let name = g.display_name.to_lowercase();
+        !["claude", "gpt", "3p"].iter().any(|key| name.contains(key))
+    });
+}
+
 #[cfg(test)]
 mod endpoint_order_tests {
     use super::*;
+
+    #[test]
+    fn third_party_group_needs_an_offered_model() {
+        let kept = |models: &[&str]| {
+            let mut quota = QuotaData::new();
+            for name in models {
+                quota.add_model(
+                    serde_json::from_value(serde_json::json!(
+                        {"name": name, "percentage": 0, "reset_time": ""}
+                    ))
+                    .unwrap(),
+                );
+            }
+            let mut groups = crate::modules::local_quota::parse_groups(
+                &serde_json::json!({"groups": [
+                    {"displayName": "Gemini Models", "buckets": []},
+                    {"displayName": "Claude and GPT models", "buckets": []}
+                ]}),
+                0,
+            );
+            drop_unusable_third_party(&mut groups, &quota.models);
+            groups.len()
+        };
+        assert_eq!(kept(&["gemini-3-flash"]), 1);
+        assert_eq!(kept(&["gemini-3-flash", "claude-opus-5-5-medium"]), 2);
+        assert_eq!(kept(&[]), 2);
+    }
 
     #[test]
     fn final_403_only_marks_forbidden_without_other_errors() {

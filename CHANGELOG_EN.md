@@ -3,6 +3,8 @@
 > Complete version history for Antigravity Tools. Return to project home at [README_EN.md](README_EN.md).
 
 *   **Version History**:
+    *   **v5.0.6 (2026-12-25)**:
+        -   **[Free accounts]** Accounts that are offered no Claude/GPT model no longer show a Claude quota, are left out of the dashboard's Claude total, and are not recommended for Claude; corrects v5.0.3 and v5.0.4 (REVIEW section 43).
     *   **v5.0.5 (2026-12-25)**:
         -   **[Current account]** While Antigravity is running, the account it is signed in to is used, so a credential store that already holds another account no longer shows the wrong one. When it is closed, the credential store is read as before (REVIEW section 43).
     *   **v5.0.4 (2026-12-25)**:
