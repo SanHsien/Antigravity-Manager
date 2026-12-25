@@ -3,6 +3,8 @@
 > Complete version history for Antigravity Tools. Return to project home at [README_EN.md](README_EN.md).
 
 *   **Version History**:
+    *   **v5.0.5 (2026-12-25)**:
+        -   **[Current account]** While Antigravity is running, the account it is signed in to is used, so a credential store that already holds another account no longer shows the wrong one. When it is closed, the credential store is read as before (REVIEW section 43).
     *   **v5.0.4 (2026-12-25)**:
         -   **[Current account]** After switching accounts inside Antigravity, the mini window and the tray menu show the account actually signed in, not the last one this app switched to; the tray's "refresh" and "switch to next" follow it too (REVIEW section 43).
         -   **[Free accounts]** The current-account card and the mini window also list the Claude quota of free accounts, like the accounts page.

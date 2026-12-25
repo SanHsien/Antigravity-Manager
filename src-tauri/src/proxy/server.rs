@@ -1375,10 +1375,8 @@ async fn admin_export_accounts(
 }
 
 async fn admin_active_clients() -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    tokio::task::spawn_blocking(crate::modules::account::detect_active_clients_status)
+    crate::modules::account::active_clients_status()
         .await
-        .map_err(|e| e.to_string())
-        .and_then(|r| r)
         .map(Json)
         .map_err(|error| {
             (

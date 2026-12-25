@@ -34,6 +34,26 @@ pub(crate) static SHARED_TEST_ENV_LOCK: Lazy<std::sync::Mutex<()>> =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_app_overrides_the_detected_account_only_when_managed() {
+        let accounts: Vec<crate::models::AccountSummary> = serde_json::from_value(serde_json::json!([
+            {"id": "pro", "email": "pro@example.test", "name": null, "created_at": 0, "last_used": 0},
+            {"id": "free", "email": "Free@example.test", "name": null, "created_at": 0, "last_used": 0}
+        ]))
+        .unwrap();
+        let mut status = crate::models::ActiveClientsStatus {
+            classic_account_id: Some("pro".into()),
+            agy_account_id: Some("pro".into()),
+            ..Default::default()
+        };
+        apply_live_sign_in(&mut status, "unknown@example.test", &accounts);
+        assert_eq!(status.classic_account_id.as_deref(), Some("pro"));
+        apply_live_sign_in(&mut status, "free@example.test", &accounts);
+        assert_eq!(status.classic_account_id.as_deref(), Some("free"));
+        assert_eq!(status.classic_email.as_deref(), Some("Free@example.test"));
+        assert_eq!(status.agy_account_id.as_deref(), Some("pro"));
+    }
     use std::collections::HashSet;
 
     // Share the global env mutex across all tests touching ABV_DATA_DIR
@@ -3686,6 +3706,36 @@ pub fn set_current_account_id_with_target(
         }
     }
     save_account_index(&index)
+}
+
+/// `detect_active_clients_status`, corrected by the running Antigravity app. The credential store
+/// can already hold another account while the app keeps using the one it started with.
+pub async fn active_clients_status() -> Result<crate::models::ActiveClientsStatus, String> {
+    let live_email = crate::modules::local_quota::signed_in_email().await;
+    tokio::task::spawn_blocking(move || {
+        let mut status = detect_active_clients_status()?;
+        if let Some(email) = live_email {
+            apply_live_sign_in(&mut status, &email, &load_account_index()?.accounts);
+        }
+        Ok(status)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// An email this app does not manage leaves the detected account as it is.
+fn apply_live_sign_in(
+    status: &mut crate::models::ActiveClientsStatus,
+    email: &str,
+    accounts: &[crate::models::AccountSummary],
+) {
+    if let Some(account) = accounts
+        .iter()
+        .find(|a| a.email.eq_ignore_ascii_case(email.trim()))
+    {
+        status.classic_account_id = Some(account.id.clone());
+        status.classic_email = Some(account.email.clone());
+    }
 }
 
 /// 智能探查并获取经典款、Antigravity IDE、Antigravity CLI 三大客户端当前各自生效的账号状态
