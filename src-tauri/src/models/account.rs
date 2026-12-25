@@ -421,7 +421,11 @@ impl Account {
     }
 
     pub fn update_quota(&mut self, mut quota: QuotaData) {
-        // A failed/partial summary is not evidence that a previously observed bucket recovered.
+        // A failed summary keeps the last known buckets. A successful one that omits a bucket is
+        // not evidence that an exhausted bucket recovered, but any other old value is just stale:
+        // keeping it showed a four-day-old percentage as the current quota.
+        let now = chrono::Utc::now().timestamp();
+        let has_fresh_groups = quota.quota_groups.as_ref().is_some_and(|g| !g.is_empty());
         if let Some(existing) = &self.quota {
             if let Some(old_groups) = &existing.quota_groups {
                 let groups = quota.quota_groups.get_or_insert_with(Vec::new);
@@ -437,6 +441,13 @@ impl Account {
                             groups.len() - 1
                         });
                     for old_bucket in &old_group.buckets {
+                        let reported = groups[index]
+                            .buckets
+                            .iter()
+                            .any(|b| b.bucket_id == old_bucket.bucket_id);
+                        if has_fresh_groups && !reported && !old_bucket.is_exhausted(now) {
+                            continue;
+                        }
                         let mut previous = old_bucket.clone();
                         let observed_at = *previous
                             .observed_at
@@ -459,6 +470,7 @@ impl Account {
                         }
                     }
                 }
+                groups.retain(|g| !g.buckets.is_empty());
             }
         }
         if quota.subscription_tier.is_none() {

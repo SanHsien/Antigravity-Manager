@@ -1,8 +1,10 @@
 import type { ClientTarget } from '../../utils/dashboardGreeting';
-import { CheckCircle, Mail, Diamond, Gem, Circle, Tag, Lock, Clock } from 'lucide-react';
+import { CheckCircle, Mail, Diamond, Gem, Circle, Tag, Lock } from 'lucide-react';
 import { Account, getAccountTier } from '../../types/account';
 import { formatTimeRemaining } from '../../utils/format';
-import { findQuotaModel, getModelProtectionKey, getModelDisplayName, findImageQuotaModel } from '../../config/modelConfig';
+import { getModelConfig, getModelProtectionKey } from '../../config/modelConfig';
+import { useConfigStore } from '../../stores/useConfigStore';
+import { getPinnedQuotaRows } from '../../utils/pinnedQuota';
 
 interface CurrentAccountProps {
     account: Account | null;
@@ -15,6 +17,7 @@ import { useTranslation } from 'react-i18next';
 
 function CurrentAccount({ account, onSwitch, selectedClient, onClientChange }: CurrentAccountProps) {
     const { t } = useTranslation();
+    const { config } = useConfigStore();
     const clientTabs = (
         <span className="inline-flex gap-1 rounded-full bg-base-200 p-1">
             {(['classic', 'ide', 'agy'] as const).map((client) => (
@@ -40,18 +43,11 @@ function CurrentAccount({ account, onSwitch, selectedClient, onClientChange }: C
         );
     }
 
-    const geminiProModel = findQuotaModel(account.quota?.models, 'gemini-pro');
-    const geminiFlashModel = findQuotaModel(account.quota?.models, 'gemini-flash');
-
-    const geminiImageModel = findImageQuotaModel(account.quota?.models);
-    const nowSeconds = Math.floor(Date.now() / 1000);
-    const imageProtectionKey = getModelProtectionKey(geminiImageModel?.name || '');
-    const liveImageLimit = imageProtectionKey
-        ? account.live_limited_models?.[imageProtectionKey]
-        : undefined;
-    const isImageLiveLimited = Boolean(liveImageLimit && liveImageLimit.until > nowSeconds);
-
-    const claudeModel = findQuotaModel(account.quota?.models, 'claude');
+    const quotaRows = getPinnedQuotaRows(
+        account.quota,
+        config?.pinned_quota_models?.models,
+        id => getModelConfig(id)?.label,
+    );
 
     return (
         <div className="bg-white dark:bg-base-100 rounded-xl p-4 shadow-xs border border-gray-100 dark:border-base-200 h-full flex flex-col">
@@ -101,129 +97,33 @@ function CurrentAccount({ account, onSwitch, selectedClient, onClientChange }: C
                     )}
                 </div>
 
-                {/* Gemini Pro 配额 */}
-                {geminiProModel && (
-                    <div className="space-y-1.5">
-                        <div className="flex justify-between items-baseline">
-                            <span className="text-xs font-medium text-gray-600 dark:text-gray-400 flex items-center gap-1">
-                                {(account.protected_models?.includes('gemini-3-pro-high') || account.protected_models?.includes('gemini-3.1-pro-high')) && <Lock className="w-2.5 h-2.5 text-rose-500" />}
-                                {getModelDisplayName(geminiProModel)}
-                            </span>
-                            <div className="flex items-center gap-2">
-                                <span className="text-[10px] text-gray-400 dark:text-gray-500" title={`${t('accounts.reset_time')}: ${new Date(geminiProModel.reset_time).toLocaleString()}`}>
-                                    {geminiProModel.reset_time ? `R: ${formatTimeRemaining(geminiProModel.reset_time)}` : t('common.unknown')}
+                {quotaRows.map(row => {
+                    const tone = row.percentage < 20 ? 'rose'
+                        : row.percentage < 50 ? 'amber' : row.isClaude ? 'cyan' : 'emerald';
+                    const text = { rose: 'text-rose-600 dark:text-rose-400', amber: 'text-amber-600 dark:text-amber-400', cyan: 'text-cyan-600 dark:text-cyan-400', emerald: 'text-emerald-600 dark:text-emerald-400' }[tone];
+                    const bar = { rose: 'from-rose-400 to-rose-500', amber: 'from-amber-400 to-amber-500', cyan: 'from-cyan-400 to-cyan-500', emerald: 'from-emerald-400 to-emerald-500' }[tone];
+                    return (
+                        <div key={row.id} className="space-y-1.5">
+                            <div className="flex justify-between items-baseline">
+                                <span className="text-xs font-medium text-gray-600 dark:text-gray-400 flex items-center gap-1">
+                                    {account.protected_models?.includes(getModelProtectionKey(row.id) ?? row.id) && <Lock className="w-2.5 h-2.5 text-rose-500" />}
+                                    {row.label}
                                 </span>
-                                <span className={`text-xs font-bold ${geminiProModel.percentage >= 50 ? 'text-emerald-600 dark:text-emerald-400' :
-                                    geminiProModel.percentage >= 20 ? 'text-amber-600 dark:text-amber-400' : 'text-rose-600 dark:text-rose-400'
-                                    }`}>
-                                    {geminiProModel.percentage}%
-                                </span>
+                                <div className="flex items-center gap-2">
+                                    <span className="text-[10px] text-gray-400 dark:text-gray-500"
+                                        title={row.resetTime ? `${t('accounts.reset_time')}: ${new Date(row.resetTime).toLocaleString()}` : undefined}>
+                                        {row.resetTime ? `R: ${formatTimeRemaining(row.resetTime)}` : t('common.unknown')}
+                                    </span>
+                                    <span className={`text-xs font-bold ${text}`}>{row.percentage}%</span>
+                                </div>
+                            </div>
+                            <div className="w-full bg-gray-100 dark:bg-base-300 rounded-full h-1.5 overflow-hidden">
+                                <div className={`h-full rounded-full transition-all duration-700 bg-gradient-to-r ${bar}`}
+                                    style={{ width: `${row.percentage}%` }}></div>
                             </div>
                         </div>
-                        <div className="w-full bg-gray-100 dark:bg-base-300 rounded-full h-1.5 overflow-hidden">
-                            <div
-                                className={`h-full rounded-full transition-all duration-700 ${geminiProModel.percentage >= 50 ? 'bg-gradient-to-r from-emerald-400 to-emerald-500' :
-                                    geminiProModel.percentage >= 20 ? 'bg-gradient-to-r from-amber-400 to-amber-500' :
-                                        'bg-gradient-to-r from-rose-400 to-rose-500'
-                                    }`}
-                                style={{ width: `${geminiProModel.percentage}%` }}
-                            ></div>
-                        </div>
-                    </div>
-                )}
-                {/* Gemini 3 Pro Image 配额 */}
-                {geminiImageModel && (
-                    <div className="space-y-1.5">
-                        <div className="flex justify-between items-baseline">
-                            <span className="text-xs font-medium text-gray-600 dark:text-gray-400 flex items-center gap-1">
-                                {isImageLiveLimited && <Clock className="w-2.5 h-2.5 text-amber-500" />}
-                                {(imageProtectionKey && account.protected_models?.includes(imageProtectionKey)) && <Lock className="w-2.5 h-2.5 text-rose-500" />}
-                                {getModelDisplayName(geminiImageModel)}
-                            </span>
-                            <div className="flex items-center gap-2">
-                                <span className="text-[10px] text-gray-400 dark:text-gray-500" title={`${t('accounts.reset_time')}: ${new Date(geminiImageModel.reset_time).toLocaleString()}`}>
-                                    {geminiImageModel.reset_time ? `R: ${formatTimeRemaining(geminiImageModel.reset_time)}` : t('common.unknown')}
-                                </span>
-                                <span className={`text-xs font-bold ${geminiImageModel.percentage >= 50 ? 'text-emerald-600 dark:text-emerald-400' :
-                                    geminiImageModel.percentage >= 20 ? 'text-amber-600 dark:text-amber-400' : 'text-rose-600 dark:text-rose-400'
-                                    }`}>
-                                    {geminiImageModel.percentage}%
-                                </span>
-                            </div>
-                        </div>
-                        <div className="w-full bg-gray-100 dark:bg-base-300 rounded-full h-1.5 overflow-hidden">
-                            <div
-                                className={`h-full rounded-full transition-all duration-700 ${geminiImageModel.percentage >= 50 ? 'bg-gradient-to-r from-emerald-400 to-emerald-500' :
-                                    geminiImageModel.percentage >= 20 ? 'bg-gradient-to-r from-amber-400 to-amber-500' :
-                                        'bg-gradient-to-r from-rose-400 to-rose-500'
-                                    }`}
-                                style={{ width: `${geminiImageModel.percentage}%` }}
-                            ></div>
-                        </div>
-                    </div>
-                )}
-
-                {/* Gemini Flash 配额 */}
-                {geminiFlashModel && (
-                    <div className="space-y-1.5">
-                        <div className="flex justify-between items-baseline">
-                            <span className="text-xs font-medium text-gray-600 dark:text-gray-400 flex items-center gap-1">
-                                {account.protected_models?.includes('gemini-3-flash') && <Lock className="w-2.5 h-2.5 text-rose-500" />}
-                                {getModelDisplayName(geminiFlashModel)}
-                            </span>
-                            <div className="flex items-center gap-2">
-                                <span className="text-[10px] text-gray-400 dark:text-gray-500" title={`${t('accounts.reset_time')}: ${new Date(geminiFlashModel.reset_time).toLocaleString()}`}>
-                                    {geminiFlashModel.reset_time ? `R: ${formatTimeRemaining(geminiFlashModel.reset_time)}` : t('common.unknown')}
-                                </span>
-                                <span className={`text-xs font-bold ${geminiFlashModel.percentage >= 50 ? 'text-emerald-600 dark:text-emerald-400' :
-                                    geminiFlashModel.percentage >= 20 ? 'text-amber-600 dark:text-amber-400' : 'text-rose-600 dark:text-rose-400'
-                                    }`}>
-                                    {geminiFlashModel.percentage}%
-                                </span>
-                            </div>
-                        </div>
-                        <div className="w-full bg-gray-100 dark:bg-base-300 rounded-full h-1.5 overflow-hidden">
-                            <div
-                                className={`h-full rounded-full transition-all duration-700 ${geminiFlashModel.percentage >= 50 ? 'bg-gradient-to-r from-emerald-400 to-emerald-500' :
-                                    geminiFlashModel.percentage >= 20 ? 'bg-gradient-to-r from-amber-400 to-amber-500' :
-                                        'bg-gradient-to-r from-rose-400 to-rose-500'
-                                    }`}
-                                style={{ width: `${geminiFlashModel.percentage}%` }}
-                            ></div>
-                        </div>
-                    </div>
-                )}
-
-                {/* Claude 配额 */}
-                {claudeModel && (
-                    <div className="space-y-1.5">
-                        <div className="flex justify-between items-baseline">
-                            <span className="text-xs font-medium text-gray-600 dark:text-gray-400 flex items-center gap-1">
-                                {account.protected_models?.includes('claude') && <Lock className="w-2.5 h-2.5 text-rose-500" />}
-                                {getModelDisplayName(claudeModel, t('common.claude_series', 'Claude 系列'))}
-                            </span>
-                            <div className="flex items-center gap-2">
-                                <span className="text-[10px] text-gray-400 dark:text-gray-500" title={`${t('accounts.reset_time')}: ${new Date(claudeModel.reset_time).toLocaleString()}`}>
-                                    {claudeModel.reset_time ? `R: ${formatTimeRemaining(claudeModel.reset_time)}` : t('common.unknown')}
-                                </span>
-                                <span className={`text-xs font-bold ${claudeModel.percentage >= 50 ? 'text-cyan-600 dark:text-cyan-400' :
-                                    claudeModel.percentage >= 20 ? 'text-orange-600 dark:text-orange-400' : 'text-rose-600 dark:text-rose-400'
-                                    }`}>
-                                    {claudeModel.percentage}%
-                                </span>
-                            </div>
-                        </div>
-                        <div className="w-full bg-gray-100 dark:bg-base-300 rounded-full h-1.5 overflow-hidden">
-                            <div
-                                className={`h-full rounded-full transition-all duration-700 ${claudeModel.percentage >= 50 ? 'bg-gradient-to-r from-cyan-400 to-cyan-500' :
-                                    claudeModel.percentage >= 20 ? 'bg-gradient-to-r from-orange-400 to-orange-500' :
-                                        'bg-gradient-to-r from-rose-400 to-rose-500'
-                                    }`}
-                                style={{ width: `${claudeModel.percentage}%` }}
-                            ></div>
-                        </div>
-                    </div>
-                )}
+                    );
+                })}
             </div>
 
             {onSwitch && (

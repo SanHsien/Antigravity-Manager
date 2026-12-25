@@ -15,43 +15,6 @@ export function categorizeModel(name: string): ModelCategory {
     return 'other';
 }
 
-export interface ModelDisplayNameInput {
-    name: string;
-    display_name?: string;
-}
-
-const DEFAULT_MODEL_LABELS: Record<string, string> = {
-    'gemini-pro-agent': 'gemini-3.1-pro-high',
-    'gemini-3.1-pro-high': 'gemini-3.1-pro-high',
-    'gemini-3.1-pro': 'gemini-3.1-pro',
-    'gemini-3.1-pro-low': 'gemini-3.1-pro-low',
-    'gemini-2.5-pro': 'gemini-2.5-pro',
-    'gemini-3.8-flash': 'gemini-3.8-flash',
-    'gemini-3.7-flash': 'gemini-3.7-flash',
-    'gemini-3.5-flash': 'gemini-3.5-flash',
-    'gemini-3-flash': 'gemini-3-flash',
-    'gemini-2.5-flash': 'gemini-2.5-flash',
-    'gemini-3.1-flash-image': 'gemini-3.1-flash-image',
-    'gemini-3-pro-image': 'gemini-3-pro-image',
-    'claude-sonnet-4-6': 'claude-sonnet-4-6',
-    'claude-opus-4-6-thinking': 'claude-opus-4-6-thinking',
-    'claude-sonnet-4-5': 'claude-sonnet-4-5',
-    'claude-haiku-4-5': 'claude-haiku-4-5',
-};
-
-export function getModelDisplayName(
-    model: ModelDisplayNameInput | null | undefined,
-    fallback?: string,
-): string {
-    if (model) {
-        if (model.name) {
-            return DEFAULT_MODEL_LABELS[model.name] || model.name;
-        }
-        if (model.display_name) return model.display_name;
-    }
-    return fallback ?? '';
-}
-
 /**
  * 按优先级查找配额模型：先精确匹配首选名，再按类别 fallback。
  */
@@ -62,8 +25,8 @@ export function findQuotaModel<T extends { name: string }>(
     if (!models || models.length === 0) return undefined;
     const preferred: Partial<Record<ModelCategory, string[]>> = {
         'gemini-pro': ['gemini-pro-agent', 'gemini-3.1-pro-high', 'gemini-3.1-pro', 'gemini-3.1-pro-low', 'gemini-2.5-pro'],
-        'gemini-flash': ['gemini-3-flash-agent', 'gemini-3-flash', 'gemini-3.5-flash'],
-        'claude': ['claude-sonnet-4-6', 'claude-opus-4-6-thinking'],
+        'gemini-flash': ['gemini-3.8-flash-tiered', 'gemini-3-flash-agent', 'gemini-3-flash', 'gemini-3.5-flash'],
+        'claude': ['claude-opus-5-5-medium', 'claude-sonnet-5-5-medium', 'claude-sonnet-4-6', 'claude-opus-4-6-thinking'],
     };
     const names = preferred[category];
     if (names) {
@@ -98,20 +61,6 @@ export function findImageQuotaModel<T extends { name: string }>(
         const c = categorizeModel(m.name);
         return c === 'gemini-flash-image' || c === 'gemini-pro-image';
     });
-}
-
-/** 账号管理 pin 列表缺省图像选择器时补入代表 Image，与仪表盘对齐。 */
-export const DEFAULT_IMAGE_PIN_SELECTOR = 'gemini-3.1-flash-image';
-
-export function ensurePinnedImageSelector(selectorIds: string[] | undefined): string[] {
-    const pinned = selectorIds ? [...selectorIds] : [];
-    const hasImage = pinned.some(id => {
-        const category = categorizeModel(id);
-        return category === 'gemini-flash-image' || category === 'gemini-pro-image';
-    });
-    if (hasImage) return pinned;
-    pinned.push(DEFAULT_IMAGE_PIN_SELECTOR);
-    return pinned;
 }
 
 export interface QuotaModelSelection<T> {

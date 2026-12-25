@@ -1,5 +1,5 @@
 # Antigravity Tools 🚀
-> Professional Account Management & Protocol Proxy System for AI Services (v5.0.1)
+> Professional Account Management & Protocol Proxy System for AI Services (v5.0.2)
 
 <div align="center">
   <img src="public/icon.png" width="100" height="100" alt="Antigravity Tools Logo">
@@ -11,7 +11,7 @@
       <img src="https://img.shields.io/github/v/release/SanHsien/Antigravity-Manager?color=blue&style=flat-square" alt="GitHub release">
     </a>
     <a href="https://github.com/SanHsien/Antigravity-Manager">
-      <img src="https://img.shields.io/badge/Version-5.0.1-blue?style=flat-square" alt="Version">
+      <img src="https://img.shields.io/badge/Version-5.0.2-blue?style=flat-square" alt="Version">
     </a>
     <img src="https://img.shields.io/badge/Tauri-v2-orange?style=flat-square" alt="Tauri">
     <img src="https://img.shields.io/badge/Backend-Rust-red?style=flat-square" alt="Rust">
@@ -303,7 +303,7 @@ In clients that support OpenAI protocol (e.g., Cherry Studio), you can configure
 
 ## 📝 Changelog
 
-### v5.0.1 (release notes draft; not yet published)
+### v5.0.1
 
 - Fix 429 delays, expired validation blocks, Gemini `?key=` authentication and log redaction, session fingerprints, Claude tool calls and OpenAI Chat terminal frames (REVIEW 00.2).
 - Fix Web settings persistence/hot reload and corrupted-image 400 recovery (good images may also be omitted; see CHANGELOG; REVIEW 00.3–00.4).

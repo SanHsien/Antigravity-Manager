@@ -80,7 +80,9 @@ function Dashboard() {
             if (modelKey === 'gemini-image') {
                 return findImageQuotaModel(a.quota?.models)?.percentage ?? null;
             }
-            return findQuotaModel(a.quota?.models, modelKey)?.percentage ?? null;
+            // Pro models are gone from the account lists; Flash draws on the same Gemini quota.
+            return (findQuotaModel(a.quota?.models, modelKey)
+                ?? (modelKey === 'gemini-pro' ? findQuotaModel(a.quota?.models, 'gemini-flash') : undefined))?.percentage ?? null;
         };
 
         const getWeeklyQuota = (a: Account, modelKey: 'gemini-pro' | 'gemini-image' | 'claude'): number | null => {

@@ -27,6 +27,37 @@ export interface ModelConfig {
  * 键为模型 ID，值为模型配置
  */
 export const MODEL_CONFIG: Record<string, ModelConfig> = {
+    // Gemini 4 系列（共用同一組額度）
+    'gemini-4-neon': {
+        label: 'Gemini 4 Neon',
+        shortLabel: 'G4 Neon',
+        protectedKey: 'gemini-4-neon',
+        Icon: Gemini.Color,
+        i18nKey: '',
+        i18nDescKey: '',
+        group: 'Gemini 4',
+        tags: ['neon'],
+    },
+    'gemini-4-carbon': {
+        label: 'Gemini 4 Carbon',
+        shortLabel: 'G4 Carbon',
+        protectedKey: 'gemini-4-carbon',
+        Icon: Gemini.Color,
+        i18nKey: '',
+        i18nDescKey: '',
+        group: 'Gemini 4',
+        tags: ['carbon'],
+    },
+    'gemini-4-helium': {
+        label: 'Gemini 4 Helium',
+        shortLabel: 'G4 Helium',
+        protectedKey: 'gemini-4-helium',
+        Icon: Gemini.Color,
+        i18nKey: '',
+        i18nDescKey: '',
+        group: 'Gemini 4',
+        tags: ['helium'],
+    },
     // Gemini 3.x 系列
     'gemini-3.8-flash': {
         label: 'Gemini 3.8 Flash',
@@ -272,6 +303,26 @@ export const MODEL_CONFIG: Record<string, ModelConfig> = {
     },
 
     // Claude 系列
+    'claude-opus-5-5-medium': {
+        label: 'Claude Opus 5.5 (Medium)',
+        shortLabel: 'Claude Opus 5.5',
+        protectedKey: 'claude',
+        Icon: Claude.Color,
+        i18nKey: '',
+        i18nDescKey: '',
+        group: 'Claude',
+        tags: ['opus'],
+    },
+    'claude-sonnet-5-5-medium': {
+        label: 'Claude Sonnet 5.5 (Medium)',
+        shortLabel: 'Claude Sonnet 5.5',
+        protectedKey: 'claude',
+        Icon: Claude.Color,
+        i18nKey: '',
+        i18nDescKey: '',
+        group: 'Claude',
+        tags: ['sonnet'],
+    },
     'claude-sonnet-4-6': {
         label: 'Claude 4.6',
         shortLabel: 'Claude 4.6',
@@ -394,7 +445,7 @@ export function inferModelGroup(modelIdOrName: string): string {
 /**
  * 组排序权威优先级 (保留向后兼容导出)
  */
-export const CANONICAL_GROUP_ORDER = ['Gemini 3', 'Gemini 2.5', 'Gemini', 'Claude', 'OpenAI', 'Other', 'Dynamic'];
+export const CANONICAL_GROUP_ORDER = ['Gemini 4', 'Gemini 3', 'Gemini 2.5', 'Gemini', 'Claude', 'OpenAI', 'Other', 'Dynamic'];
 
 /**
  * 从模型名称或 ID 中提取数字代号版本 (用于降序排列)
@@ -515,11 +566,8 @@ export function sortModels<T extends { id: string; name?: string; group?: string
 export {
     categorizeModel,
     getModelProtectionKey,
-    getModelDisplayName,
     findQuotaModel,
     findImageQuotaModel,
-    ensurePinnedImageSelector,
-    DEFAULT_IMAGE_PIN_SELECTOR,
     resolveQuotaModels,
     type ModelCategory,
     type QuotaModelSelection,

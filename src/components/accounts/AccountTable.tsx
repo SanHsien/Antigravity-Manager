@@ -56,7 +56,8 @@ import { cn } from '../../utils/cn';
 import { useConfigStore } from '../../stores/useConfigStore';
 import { QuotaItem } from './QuotaItem';
 import { getModelQuotaDisplay } from '../../utils/quotaDisplay';
-import { MODEL_CONFIG, sortModels, resolveQuotaModels, ensurePinnedImageSelector } from '../../config/modelConfig';
+import { DEFAULT_PINNED_MODELS, isPinAvailable } from '../../utils/pinnedQuota';
+import { MODEL_CONFIG, sortModels, resolveQuotaModels } from '../../config/modelConfig';
 import { categorizeModel, getModelProtectionKey } from '../../utils/modelCategory';
 import { getValidationBlockedStatusLabel } from './accountValidationStatus';
 import { getLiveLimitForModel } from '../../utils/liveLimit';
@@ -373,9 +374,7 @@ function AccountRowContent({
     }, [quotaWindow, account.quota?.quota_groups]);
 
     // 获取要显示的模型列表
-    const pinnedModels = ensurePinnedImageSelector(
-        config?.pinned_quota_models?.models || Object.keys(MODEL_CONFIG),
-    );
+    const pinnedModels = config?.pinned_quota_models?.models || DEFAULT_PINNED_MODELS;
 
     // 根据 show_all 状态决定显示哪些模型
     const uniqueLabels = new Set<string>();
@@ -394,7 +393,7 @@ function AccountRowContent({
             : resolveQuotaModels(account.quota?.models, pinnedModels).map(sel => {
                 const selectorConfig = MODEL_CONFIG[sel.selectorId.toLowerCase()];
                 const resolvedConfig = sel.model ? MODEL_CONFIG[sel.model.name.toLowerCase()] : undefined;
-                if (!selectorConfig && !sel.model) return null;
+                if (!sel.model && (!selectorConfig || !isPinAvailable(sel.selectorId, account.quota))) return null;
                 const label = sel.model?.display_name
                     || (resolvedConfig?.shortLabel || resolvedConfig?.label)
                     || (selectorConfig?.shortLabel || selectorConfig?.label)

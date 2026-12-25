@@ -9,15 +9,13 @@
 import {
     categorizeModel,
     getModelProtectionKey,
-    getModelDisplayName,
     findQuotaModel,
     findImageQuotaModel,
-    ensurePinnedImageSelector,
-    DEFAULT_IMAGE_PIN_SELECTOR,
     resolveQuotaModels,
     type ModelCategory,
 } from '../../utils/modelCategory';
 import { getModelQuotaDisplay } from '../../utils/quotaDisplay';
+import { getPinnedQuotaRows, isPinAvailable } from '../../utils/pinnedQuota';
 // Compile-time guard: if findImageQuotaModel is removed from the config re-export,
 // the type alias test below fails with TS2724 on `pnpm tsc --noEmit`.
 function __noop<T>(): void { const _x: T[] = []; void _x; }
@@ -89,30 +87,6 @@ const protectionCases: Array<[string, string | null]> = [
 for (const [name, expected] of protectionCases) {
     test(`getModelProtectionKey("${name}")`, () => {
         assertEqual(getModelProtectionKey(name), expected);
-    });
-}
-
-// ── getModelDisplayName ──────────────────────────────────────────────────────
-
-type ModelInput = { name: string; display_name?: string } | null | undefined;
-
-const displayNameCases: Array<[ModelInput, string | undefined, string]> = [
-    [{ name: 'gemini-3-pro-high', display_name: 'Gemini 3.1 Pro High' }, undefined, 'Gemini 3.1 Pro High'],
-    [{ name: 'gemini-3-flash' }, undefined, 'Gemini 3 Flash'],
-    [{ name: 'gemini-3.1-flash-image', display_name: undefined }, undefined, 'Gemini 3.1 Flash Image'],
-    [undefined, 'Claude 系列', 'Claude 系列'],
-    [null, undefined, ''],
-    [{ name: 'claude-opus-4-6-thinking', display_name: 'Claude Opus 4.6 TK' }, undefined, 'Claude Opus 4.6 TK'],
-];
-
-for (const [model, fallback, expected] of displayNameCases) {
-    const label = model === null
-        ? 'getModelDisplayName(null)'
-        : model === undefined
-            ? `getModelDisplayName(undefined, '${fallback}')`
-            : `getModelDisplayName({name:'${model.name}'${model.display_name ? `, display_name:'${model.display_name}'` : ''}})`;
-    test(label, () => {
-        assertEqual(getModelDisplayName(model, fallback), expected);
     });
 }
 
@@ -201,61 +175,34 @@ for (const [models, expected] of imageNameCases) {
     });
 }
 
-// ── ensurePinnedImageSelector (account management pin gap) ─────────────────
+// ── pinned quota rows ──────────────────────────────────────────────────────
 
-test('ensurePinnedImageSelector: empty list gains default image pin', () => {
-    const result = ensurePinnedImageSelector([]);
-    assertEqual(result.length, 1);
-    assertEqual(result[0], DEFAULT_IMAGE_PIN_SELECTOR);
+test('pinned rows: a Gemini 4 pin uses its group quota, only when the account has the model', () => {
+    const later = new Date(Date.now() + 7200000).toISOString();
+    const quota = (description: string, buckets: any[], models: any[] = []) => ({
+        models, last_updated: 0,
+        quota_groups: [{ display_name: 'Gemini Models', description, buckets }],
+    });
+    const weekly = { bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.45, reset_time: later };
+    const fiveHour = { bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0, reset_time: later };
+    const pro = quota('Models within this group: Gemini Neon, Gemini Helium', [weekly, fiveHour]);
+    const free = quota('Models within this group: Gemini Flash, Gemini Pro', [weekly],
+        [{ name: 'gemini-3-flash', percentage: 45, reset_time: later }]);
+    const label = (id: string) => id.toUpperCase();
+
+    const rows = getPinnedQuotaRows(pro, ['gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5-medium'], label);
+    assertEqual(rows.map(r => `${r.label}=${r.percentage}`).join(), 'GEMINI-4-NEON=0');
+    assertEqual(rows[0].resetTime, later);
+    assertEqual(getPinnedQuotaRows(free, undefined, label).map(r => `${r.id}=${r.percentage}`).join(), 'gemini-3-flash=45');
+    assertEqual(getPinnedQuotaRows(undefined, undefined, label).length, 0);
+    assertEqual(isPinAvailable('claude-opus-5-5-medium', free), true);
+    assertEqual(getModelQuotaDisplay('gemini-4-neon', undefined, quota('', [weekly]).quota_groups).percentage, 45);
 });
 
-test('ensurePinnedImageSelector: live user pin list without image gains flash-image', () => {
-    const livePins = [
-        'gemini-3-pro-high',
-        'gemini-3-flash',
-        'claude-sonnet-4-5-thinking',
-        'gemini-3.1-pro-high',
-        'gemini-3.1-pro-low',
-        'claude-sonnet-4-6',
-    ];
-    const result = ensurePinnedImageSelector(livePins);
-    assertEqual(result.includes(DEFAULT_IMAGE_PIN_SELECTOR), true);
-    assertEqual(result.length, livePins.length + 1);
-});
-
-test('ensurePinnedImageSelector: existing flash-image pin is unchanged', () => {
-    const pins = ['gemini-pro-agent', 'gemini-3.1-flash-image'];
-    const result = ensurePinnedImageSelector(pins);
-    assertEqual(result.length, 2);
-    assertEqual(result.join(','), pins.join(','));
-});
-
-test('ensurePinnedImageSelector: existing pro-image pin is unchanged', () => {
-    const pins = ['gemini-3-pro-image', 'gemini-3-flash'];
-    const result = ensurePinnedImageSelector(pins);
-    assertEqual(result.length, 2);
-    assertEqual(result.includes(DEFAULT_IMAGE_PIN_SELECTOR), false);
-});
-
-test('resolveQuotaModels + ensurePinnedImageSelector: live pin gap resolves Gemini 3.1 Flash Image', () => {
-    const livePins = [
-        'gemini-3-pro-high',
-        'gemini-3-flash',
-        'claude-sonnet-4-5-thinking',
-        'gemini-3.1-pro-high',
-        'gemini-3.1-pro-low',
-        'claude-sonnet-4-6',
-    ];
-    const apiModels = [
-        { name: 'gemini-pro-agent', percentage: 80 },
-        { name: 'gemini-3-flash-agent', percentage: 70 },
-        { name: 'gemini-3.1-flash-image', percentage: 92, display_name: 'Gemini 3.1 Flash Image' },
-        { name: 'claude-sonnet-4-6', percentage: 50 },
-    ];
-    const results = resolveQuotaModels(apiModels, ensurePinnedImageSelector(livePins));
-    const image = results.find(r => r.selectionKey === 'category:gemini-image');
-    assertEqual(image?.model?.name, 'gemini-3.1-flash-image');
-    assertEqual(image?.model?.display_name, 'Gemini 3.1 Flash Image');
+test('findQuotaModel: current models win over whichever comes first', () => {
+    const models = [{ name: 'claude-sonnet-5-5-high' }, { name: 'claude-opus-5-5-medium' }, { name: 'gemini-2.5-flash' }, { name: 'gemini-3.8-flash-tiered' }];
+    assertEqual(findQuotaModel(models, 'claude')?.name, 'claude-opus-5-5-medium');
+    assertEqual(findQuotaModel(models, 'gemini-flash')?.name, 'gemini-3.8-flash-tiered');
 });
 
 test('quota display: weekly exhaustion overrides raw 5h without changing protection quota', () => {

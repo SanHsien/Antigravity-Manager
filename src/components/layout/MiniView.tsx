@@ -9,7 +9,8 @@ import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 import { formatTimeRemaining, formatCompactNumber } from '../../utils/format';
 import { enterMiniMode, exitMiniMode } from '../../utils/windowManager';
-import { getModelDisplayName, findQuotaModel } from '../../config/modelConfig';
+import { getModelConfig } from '../../config/modelConfig';
+import { getPinnedQuotaRows, type PinnedQuotaRow } from '../../utils/pinnedQuota';
 import { getVersion } from '@tauri-apps/api/app';
 import { listen } from '@tauri-apps/api/event';
 
@@ -71,7 +72,7 @@ export default function MiniView() {
                 }
             } else {
                 // Fallback for web mode if needed, or import from package.json
-                setAppVersion('5.0.1');
+                setAppVersion('5.0.2');
             }
         };
         fetchVersion();
@@ -135,15 +136,15 @@ export default function MiniView() {
     };
 
 
-    // Extract specific models to match AccountRow.tsx
-    const geminiProModel = findQuotaModel(currentAccount?.quota?.models, 'gemini-pro');
-    const geminiFlashModel = findQuotaModel(currentAccount?.quota?.models, 'gemini-flash');
-
-    const claudeModel = findQuotaModel(currentAccount?.quota?.models, 'claude');
+    const quotaRows = getPinnedQuotaRows(
+        currentAccount?.quota,
+        config?.pinned_quota_models?.models,
+        id => getModelConfig(id)?.label,
+    );
 
     // Helper to render a model row
-    const renderModelRow = (model: any, displayName: string, colorClass: string) => {
-        if (!model) return null;
+    const renderModelRow = (model: PinnedQuotaRow) => {
+        const colorClass = model.isClaude ? 'cyan' : 'emerald';
 
         // Determine status color based on percentage
         const getStatusColor = (p: number) => {
@@ -160,16 +161,17 @@ export default function MiniView() {
 
         return (
             <motion.div
+                key={model.id}
                 layout
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
                 className="space-y-1.5"
             >
                 <div className="flex justify-between items-baseline">
-                    <span className="text-xs font-medium text-gray-600 dark:text-gray-400">{displayName}</span>
+                    <span className="text-xs font-medium text-gray-600 dark:text-gray-400">{model.label}</span>
                     <div className="flex items-center gap-2">
                         <span className="text-[10px] text-blue-600 dark:text-blue-400 font-mono">
-                            {model.reset_time ? `R: ${formatTimeRemaining(model.reset_time)}` : t('common.unknown')}
+                            {model.resetTime ? `R: ${formatTimeRemaining(model.resetTime)}` : t('common.unknown')}
                         </span>
                         <span className={clsx("text-xs font-bold", getStatusColor(model.percentage))}>
                             {model.percentage}%
@@ -263,11 +265,9 @@ export default function MiniView() {
                             {/* Models List */}
                             <AnimatePresence mode='popLayout'>
                                 <div className="space-y-4 !mt-0">
-                                    {renderModelRow(geminiProModel, getModelDisplayName(geminiProModel), 'emerald')}
-                                    {renderModelRow(geminiFlashModel, getModelDisplayName(geminiFlashModel), 'emerald')}
-                                    {renderModelRow(claudeModel, getModelDisplayName(claudeModel, t('common.claude_series', 'Claude 系列')), 'cyan')}
+                                    {quotaRows.map(renderModelRow)}
 
-                                    {!geminiProModel && !geminiFlashModel && !claudeModel && (
+                                    {quotaRows.length === 0 && (
                                         <div className="text-center py-4 text-xs text-gray-400">
                                             No quota data available
                                         </div>
