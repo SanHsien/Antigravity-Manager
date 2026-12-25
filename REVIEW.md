@@ -1958,3 +1958,4 @@ axum 抽取出的那一份 `Value`（上例 175.6 MB）不在這次修改範圍�
 - v5.0.4 補修：維護者在 Antigravity 內換到免費帳號後，儀表板已跟著換，迷你視窗仍顯示先前的 PRO 帳號（實機看到），系統匣選單是同樣寫法。兩者原本讀 `current_account_id`，它只在本工具切換帳號時更新。改用儀表板既有的實際登入偵測（`detect_active_clients_status`），偵測不到才退回紀錄。
 - v5.0.5 補修：安裝 5.0.4 後，畫面一致顯示 PRO 帳號，但執行中的 Antigravity 回報登入的是免費帳號，也正因免費帳號額度用完而收到 429。`detect_active_clients_status` 只讀系統憑證或紀錄，與執行中的程式不同步；為何不同步沒有查出。新增 `active_clients_status`，先問執行中的程式（`local_quota::signed_in_email`），問不到才用原本的偵測；儀表板、迷你視窗、系統匣與管理 API 都改用它。
 - v5.0.6 更正：維護者確認免費帳號沒有 Claude 額度。v5.0.3、v5.0.4 把雲端回報的「Claude and GPT models」100% 當成可用額度是錯的；免費帳號的模型清單本來就沒有 Claude。改在後端存檔前移除這種額度組（`drop_unusable_third_party`），所有畫面一起生效；儀表板平均不計入沒有該類額度的帳號。
+- v5.0.7 補修：讀出實際的系統匣選單後發現它停在舊資料（免費帳號顯示 Gemini 70%、Claude/GPT 100%，存檔是 23% 且沒有 Claude 額度組）。更新全部帳號的路徑只發出 `accounts://refreshed`，沒有重畫選單；系統匣改為監聽這個事件，管理 API 與預熱完成後的更新也補發同一事件。

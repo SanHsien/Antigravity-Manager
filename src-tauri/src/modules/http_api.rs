@@ -439,6 +439,7 @@ async fn refresh_all_quotas() -> Result<impl IntoResponse, (StatusCode, Json<Err
                     "[HTTP API] Quota refresh completed, successful {}/{} accounts",
                     stats.success, stats.total
                 ));
+                crate::modules::log_bridge::emit_accounts_refreshed();
             }
             Err(e) => {
                 logger::log_error(&format!("[HTTP API] Quota refresh failed: {}", e));

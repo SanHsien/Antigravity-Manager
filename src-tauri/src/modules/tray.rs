@@ -277,6 +277,12 @@ pub fn create_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         update_tray_menus(&handle);
     });
 
+    // Refreshing every account stores new quotas without going through the single-account command
+    let handle = app.clone();
+    app.listen("accounts://refreshed", move |_event| {
+        update_tray_menus(&handle);
+    });
+
     Ok(())
 }
 

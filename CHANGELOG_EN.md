@@ -3,6 +3,8 @@
 > Complete version history for Antigravity Tools. Return to project home at [README_EN.md](README_EN.md).
 
 *   **Version History**:
+    *   **v5.0.7 (2026-12-26)**:
+        -   **[System tray]** The tray menu is now updated after all accounts are refreshed. Before, only refreshing a single account updated it, so it could keep showing old numbers (REVIEW section 43).
     *   **v5.0.6 (2026-12-25)**:
         -   **[Free accounts]** Accounts that are offered no Claude/GPT model no longer show a Claude quota, are left out of the dashboard's Claude total, and are not recommended for Claude; corrects v5.0.3 and v5.0.4 (REVIEW section 43).
     *   **v5.0.5 (2026-12-25)**:

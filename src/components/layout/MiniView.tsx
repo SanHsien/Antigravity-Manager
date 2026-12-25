@@ -74,7 +74,7 @@ export default function MiniView() {
                 }
             } else {
                 // Fallback for web mode if needed, or import from package.json
-                setAppVersion('5.0.6');
+                setAppVersion('5.0.7');
             }
         };
         fetchVersion();

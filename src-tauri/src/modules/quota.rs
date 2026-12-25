@@ -941,6 +941,7 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                 ));
                 tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
                 let _ = crate::modules::account::refresh_all_quotas_logic().await;
+                crate::modules::log_bridge::emit_accounts_refreshed();
             });
             crate::modules::logger::log_info(&format!(
                 "[Warmup] Returning to frontend: Warmup task triggered for {} models",
@@ -1029,6 +1030,7 @@ pub async fn warm_up_account(account_id: &str) -> Result<String, String> {
             tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
         }
         let _ = crate::modules::account::refresh_all_quotas_logic().await;
+        crate::modules::log_bridge::emit_accounts_refreshed();
     });
 
     Ok(format!(
