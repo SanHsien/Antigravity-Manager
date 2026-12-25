@@ -3,6 +3,8 @@
 > Complete version history for Antigravity Tools. Return to project home at [README_EN.md](README_EN.md).
 
 *   **Version History**:
+    *   **v5.0.8 (2026-12-26)**:
+        -   **[Weekly quota]** A weekly quota with only about 1% left now shows 0%. Google already rejects requests at that point (429) while its quota summary still reports about 1.2% (REVIEW section 43).
     *   **v5.0.7 (2026-12-26)**:
         -   **[System tray]** The tray menu is now updated after all accounts are refreshed. Before, only refreshing a single account updated it, so it could keep showing old numbers (REVIEW section 43).
     *   **v5.0.6 (2026-12-25)**:

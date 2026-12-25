@@ -459,6 +459,7 @@ pub async fn fetch_quota_with_cache(
                     crate::modules::local_quota::complete(quota_groups, email).await;
                 if let Some(groups) = quota_groups.as_mut() {
                     drop_unusable_third_party(groups, &quota_data.models);
+                    zero_unusable_remainder(groups);
                 }
 
                 // [FIX #3426] Fuse real bucket quotas into models so UI doesn't show fake 100%
@@ -1055,6 +1056,16 @@ fn quota_after_final_403(
     Ok(quota)
 }
 
+/// Google answers 429 "Individual quota reached" while its own quota summary still reports about
+/// 1.2% of the weekly window, so a weekly remainder that would show as 1% counts as used up.
+fn zero_unusable_remainder(groups: &mut [crate::models::quota::QuotaGroup]) {
+    for bucket in groups.iter_mut().flat_map(|g| g.buckets.iter_mut()) {
+        if bucket.window == "weekly" && bucket.remaining_fraction < 0.015 {
+            bucket.remaining_fraction = 0.0;
+        }
+    }
+}
+
 /// The cloud reports a full "Claude and GPT models" group for free accounts too, although they
 /// are offered no such model. An empty model list says nothing, so the groups are kept then.
 fn drop_unusable_third_party(
@@ -1103,6 +1114,25 @@ mod endpoint_order_tests {
         assert_eq!(kept(&["gemini-3-flash"]), 1);
         assert_eq!(kept(&["gemini-3-flash", "claude-opus-5-5-medium"]), 2);
         assert_eq!(kept(&[]), 2);
+    }
+
+    #[test]
+    fn weekly_remainder_google_no_longer_serves_counts_as_empty() {
+        let mut groups = crate::modules::local_quota::parse_groups(
+            &serde_json::json!({"groups": [{"displayName": "Gemini Models", "buckets": [
+                {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.0116992},
+                {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.02},
+                {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.01}
+            ]}]}),
+            0,
+        );
+        zero_unusable_remainder(&mut groups);
+        let left: Vec<_> = groups[0]
+            .buckets
+            .iter()
+            .map(|b| b.remaining_fraction)
+            .collect();
+        assert_eq!(left, [0.0, 0.02, 0.01]);
     }
 
     #[test]
