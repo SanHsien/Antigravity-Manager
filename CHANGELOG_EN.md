@@ -3,6 +3,9 @@
 > Complete version history for Antigravity Tools. Return to project home at [README_EN.md](README_EN.md).
 
 *   **Version History**:
+    *   **v5.0.4 (2026-12-25)**:
+        -   **[Current account]** After switching accounts inside Antigravity, the mini window and the tray menu show the account actually signed in, not the last one this app switched to; the tray's "refresh" and "switch to next" follow it too (REVIEW section 43).
+        -   **[Free accounts]** The current-account card and the mini window also list the Claude quota of free accounts, like the accounts page.
     *   **v5.0.3 (2026-12-25)**:
         -   **[Dashboard]** "Claude quota" no longer reads 0% because free accounts list no Claude model; it now reads the quota groups, the same data the recommended accounts use (REVIEW section 43).
     *   **v5.0.2 (2026-12-25)**:
