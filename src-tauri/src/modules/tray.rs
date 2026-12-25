@@ -280,21 +280,17 @@ pub fn create_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Helper function to update tray menu
 /// The account Antigravity is signed in to. The recorded id only changes when this app switches
 /// accounts, so it goes stale once the user switches inside Antigravity.
 async fn displayed_account_id() -> Option<String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        modules::account::detect_active_clients_status()
-            .ok()
-            .and_then(|status| status.classic_account_id)
-            .or_else(|| modules::get_current_account_id().ok().flatten())
-    })
-    .await
-    .ok()
-    .flatten()
+    modules::account::active_clients_status()
+        .await
+        .ok()
+        .and_then(|status| status.classic_account_id)
+        .or_else(|| modules::get_current_account_id().ok().flatten())
 }
 
+/// Helper function to update tray menu
 pub fn update_tray_menus(app: &tauri::AppHandle) {
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {

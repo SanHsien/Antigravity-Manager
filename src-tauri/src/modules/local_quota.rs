@@ -111,12 +111,30 @@ async fn call(client: &reqwest::Client, port: u16, csrf: &str, method: &str) -> 
     response.json().await.ok()
 }
 
-async fn fetch(email: &str) -> Option<Vec<QuotaGroup>> {
-    let client = reqwest::Client::builder()
+fn client(timeout: Duration) -> Option<reqwest::Client> {
+    reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(8))
+        .timeout(timeout)
         .build()
-        .ok()?;
+        .ok()
+}
+
+/// Email the running Antigravity app is signed in to; None when it is closed or signed out.
+pub async fn signed_in_email() -> Option<String> {
+    let client = client(Duration::from_secs(3))?;
+    for (port, csrf) in tokio::task::spawn_blocking(live_servers).await.ok()? {
+        if let Some(status) = call(&client, port, &csrf, "GetUserStatus").await {
+            let email = status["userStatus"]["email"].as_str().unwrap_or_default();
+            if !email.is_empty() {
+                return Some(email.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn fetch(email: &str) -> Option<Vec<QuotaGroup>> {
+    let client = client(Duration::from_secs(8))?;
     for (port, csrf) in tokio::task::spawn_blocking(live_servers).await.ok()? {
         let Some(status) = call(&client, port, &csrf, "GetUserStatus").await else {
             continue;
@@ -177,6 +195,7 @@ mod tests {
     #[ignore]
     async fn live_app_reports_the_gemini_group() {
         let email = std::env::var("LOCAL_QUOTA_EMAIL").unwrap();
+        assert!(signed_in_email().await.as_deref() == Some(email.as_str()));
         let groups = complete(None, &email)
             .await
             .expect("app is open and signed in");
