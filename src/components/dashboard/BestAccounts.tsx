@@ -1,6 +1,7 @@
 import { TrendingUp } from 'lucide-react';
-import { Account, QuotaGroup } from '../../types/account';
+import { Account } from '../../types/account';
 import { findQuotaModel } from '../../config/modelConfig';
+import { getGroupWindowPercentage } from '../../utils/quotaDisplay';
 
 interface BestAccountsProps {
     accounts: Account[];
@@ -9,39 +10,6 @@ interface BestAccountsProps {
 }
 
 import { useTranslation } from 'react-i18next';
-
-/** 从 quota_groups 中提取 5h 或 Weekly 桶百分比 (0-100) */
-function getBucketPercentage(
-    quotaGroups: QuotaGroup[] | undefined,
-    category: 'gemini' | 'claude',
-    targetWindow: '5h' | 'weekly'
-): number | null {
-    if (!quotaGroups || quotaGroups.length === 0) return null;
-
-    for (const group of quotaGroups) {
-        const name = (group.display_name || '').toLowerCase();
-        const isTarget = category === 'claude'
-            ? (name.includes('claude') || name.includes('gpt'))
-            : (name.includes('gemini') || !name.includes('claude'));
-
-        if (isTarget) {
-            const bucket = group.buckets?.find(b => {
-                const win = (b.window || '').toLowerCase();
-                const id = (b.bucket_id || '').toLowerCase();
-                if (targetWindow === 'weekly') {
-                    return win.includes('week') || id.includes('week');
-                } else {
-                    return win.includes('5h') || id.includes('5h') || win.includes('hour') || id.includes('hour');
-                }
-            });
-
-            if (bucket && typeof bucket.remaining_fraction === 'number') {
-                return Math.round(bucket.remaining_fraction * 100);
-            }
-        }
-    }
-    return null;
-}
 
 /** 
  * 计算模型综合有效配额
@@ -81,8 +49,8 @@ function BestAccounts({ accounts, currentAccountId, onSwitch }: BestAccountsProp
         .map(a => {
             const pro5hModel = findQuotaModel(a.quota?.models, 'gemini-pro')?.percentage ?? null;
             const flash5hModel = findQuotaModel(a.quota?.models, 'gemini-flash')?.percentage ?? null;
-            const weeklyGroup = getBucketPercentage(a.quota?.quota_groups, 'gemini', 'weekly');
-            const fiveHourGroup = getBucketPercentage(a.quota?.quota_groups, 'gemini', '5h');
+            const weeklyGroup = getGroupWindowPercentage(a.quota?.quota_groups, 'gemini', 'weekly');
+            const fiveHourGroup = getGroupWindowPercentage(a.quota?.quota_groups, 'gemini', '5h');
 
             const effectivePro = calculateEffectiveQuota(pro5hModel, weeklyGroup, fiveHourGroup);
             const effectiveFlash = calculateEffectiveQuota(flash5hModel, weeklyGroup, fiveHourGroup);
@@ -107,8 +75,8 @@ function BestAccounts({ accounts, currentAccountId, onSwitch }: BestAccountsProp
         .filter(a => a.id !== currentAccountId && !a.disabled && !a.proxy_disabled)
         .map(a => {
             const claude5hModel = findQuotaModel(a.quota?.models, 'claude')?.percentage ?? null;
-            const weeklyGroup = getBucketPercentage(a.quota?.quota_groups, 'claude', 'weekly');
-            const fiveHourGroup = getBucketPercentage(a.quota?.quota_groups, 'claude', '5h');
+            const weeklyGroup = getGroupWindowPercentage(a.quota?.quota_groups, 'claude', 'weekly');
+            const fiveHourGroup = getGroupWindowPercentage(a.quota?.quota_groups, 'claude', '5h');
 
             let score = calculateEffectiveQuota(claude5hModel, weeklyGroup, fiveHourGroup);
 

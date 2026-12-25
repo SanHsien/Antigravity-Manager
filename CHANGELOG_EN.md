@@ -3,6 +3,8 @@
 > Complete version history for Antigravity Tools. Return to project home at [README_EN.md](README_EN.md).
 
 *   **Version History**:
+    *   **v5.0.3 (2026-12-25)**:
+        -   **[Dashboard]** "Claude quota" no longer reads 0% because free accounts list no Claude model; it now reads the quota groups, the same data the recommended accounts use (REVIEW section 43).
     *   **v5.0.2 (2026-12-25)**:
         -   **[Quota display]** Gemini quota of PRO accounts no longer sticks at an old value: when the cloud leaves it out, it is read from the official Antigravity app signed in to the same account on this machine; without it, nothing is shown (REVIEW section 43).
         -   **[Models shown]** The current-account card and the mini window follow the "pinned models" setting; adds Helium, Neon, Carbon and Claude Opus/Sonnet 5.5. An image model is no longer forced in.

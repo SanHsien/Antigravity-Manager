@@ -19,6 +19,7 @@ import AddAccountDialog from '../components/accounts/AddAccountDialog';
 import { showToast } from '../components/common/ToastContainer';
 import BestAccounts from '../components/dashboard/BestAccounts';
 import { findImageQuotaModel, findQuotaModel } from '../config/modelConfig';
+import { getGroupWindowPercentage } from '../utils/quotaDisplay';
 import CurrentAccount from '../components/dashboard/CurrentAccount';
 import { exportAccounts } from '../services/accountService';
 import { useAccountStore } from '../stores/useAccountStore';
@@ -76,36 +77,19 @@ function Dashboard() {
             : normalAccounts;
 
         // 2. 单账号配额提取辅助函数
-        const get5hQuota = (a: Account, modelKey: 'gemini-pro' | 'gemini-image' | 'claude'): number | null => {
-            if (modelKey === 'gemini-image') {
-                return findImageQuotaModel(a.quota?.models)?.percentage ?? null;
-            }
-            // Pro models are gone from the account lists; Flash draws on the same Gemini quota.
-            return (findQuotaModel(a.quota?.models, modelKey)
-                ?? (modelKey === 'gemini-pro' ? findQuotaModel(a.quota?.models, 'gemini-flash') : undefined))?.percentage ?? null;
-        };
+        const getWeeklyQuota = (a: Account, modelKey: 'gemini-pro' | 'gemini-image' | 'claude'): number | null =>
+            getGroupWindowPercentage(a.quota?.quota_groups, modelKey === 'claude' ? 'claude' : 'gemini', 'weekly');
 
-        const getWeeklyQuota = (a: Account, modelKey: 'gemini-pro' | 'gemini-image' | 'claude'): number | null => {
-            const isClaude = modelKey === 'claude';
-            if (a.quota?.quota_groups) {
-                for (const group of a.quota.quota_groups) {
-                    const gname = group.display_name.toLowerCase();
-                    const matches = isClaude
-                        ? (gname.includes('claude') || gname.includes('gpt') || gname.includes('3p'))
-                        : (gname.includes('gemini') || (!gname.includes('claude') && !gname.includes('gpt') && !gname.includes('3p')));
-                    if (matches) {
-                        const weekly = group.buckets?.find(b =>
-                            b.window?.toLowerCase().includes('week') ||
-                            b.bucket_id?.toLowerCase().includes('week') ||
-                            b.window?.toLowerCase().includes('7d')
-                        );
-                        if (weekly && typeof weekly.remaining_fraction === 'number') {
-                            return Math.round(weekly.remaining_fraction * 100);
-                        }
-                    }
-                }
-            }
-            return null;
+        // The quota groups are authoritative: free accounts have a Claude quota without listing any
+        // Claude model, and some of them only have a weekly window.
+        const get5hQuota = (a: Account, modelKey: 'gemini-pro' | 'gemini-image' | 'claude'): number | null => {
+            const models = a.quota?.models;
+            const model = modelKey === 'gemini-image' ? findImageQuotaModel(models)
+                : modelKey === 'claude' ? findQuotaModel(models, 'claude')
+                    : findQuotaModel(models, 'gemini-pro') ?? findQuotaModel(models, 'gemini-flash');
+            return getGroupWindowPercentage(a.quota?.quota_groups, modelKey === 'claude' ? 'claude' : 'gemini', '5h')
+                ?? model?.percentage
+                ?? (modelKey === 'gemini-image' ? null : getWeeklyQuota(a, modelKey));
         };
 
         // 计算目标底座池在指定模型下的综合指标（5H均值、周配额均值、周配额熔断加权，算法完全保持一致）

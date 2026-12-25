@@ -14,7 +14,7 @@ import {
     resolveQuotaModels,
     type ModelCategory,
 } from '../../utils/modelCategory';
-import { getModelQuotaDisplay } from '../../utils/quotaDisplay';
+import { getGroupWindowPercentage, getModelQuotaDisplay } from '../../utils/quotaDisplay';
 import { getPinnedQuotaRows, isPinAvailable } from '../../utils/pinnedQuota';
 // Compile-time guard: if findImageQuotaModel is removed from the config re-export,
 // the type alias test below fails with TS2724 on `pnpm tsc --noEmit`.
@@ -197,6 +197,20 @@ test('pinned rows: a Gemini 4 pin uses its group quota, only when the account ha
     assertEqual(getPinnedQuotaRows(undefined, undefined, label).length, 0);
     assertEqual(isPinAvailable('claude-opus-5-5-medium', free), true);
     assertEqual(getModelQuotaDisplay('gemini-4-neon', undefined, quota('', [weekly]).quota_groups).percentage, 45);
+});
+
+test('group window: read per category, null when the window is missing', () => {
+    const groups = [
+        { display_name: 'Gemini Models', buckets: [{ bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.49, reset_time: '' }] },
+        { display_name: 'Claude and GPT models', buckets: [
+            { bucket_id: '3p-weekly', window: 'weekly', remaining_fraction: 0, reset_time: '' },
+            { bucket_id: '3p-5h', window: '5h', remaining_fraction: 1, reset_time: '' }] },
+    ];
+    assertEqual(getGroupWindowPercentage(groups, 'claude', '5h'), 100);
+    assertEqual(getGroupWindowPercentage(groups, 'claude', 'weekly'), 0);
+    assertEqual(getGroupWindowPercentage(groups, 'gemini', 'weekly'), 49);
+    assertEqual(getGroupWindowPercentage(groups, 'gemini', '5h'), null);
+    assertEqual(getGroupWindowPercentage(undefined, 'claude', '5h'), null);
 });
 
 test('findQuotaModel: current models win over whichever comes first', () => {
