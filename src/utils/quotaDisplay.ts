@@ -17,9 +17,11 @@ export function getModelQuotaDisplay(modelId: string, model: ModelQuota | undefi
         && bucket.remaining_fraction <= 0.001 && Date.parse(bucket.reset_time) > Date.now())
         .reduce<(typeof buckets)[number] | undefined>((chosen, bucket) =>
             !chosen || Date.parse(bucket.reset_time) > Date.parse(chosen.reset_time) ? bucket : chosen, undefined);
+    // No model reading and no 5h window (free accounts): the weekly window is the quota.
+    const anyWeekly = model ? undefined : buckets.find(bucket => /week|7d/i.test(`${bucket.window} ${bucket.bucket_id}`));
     return {
-        percentage: weekly ? 0 : fiveHour ? Math.round(fiveHour.remaining_fraction * 100) : (model?.percentage ?? 0),
-        resetTime: weekly?.reset_time || fiveHour?.reset_time || model?.reset_time,
+        percentage: weekly ? 0 : fiveHour ? Math.round(fiveHour.remaining_fraction * 100) : (model?.percentage ?? Math.round((anyWeekly?.remaining_fraction ?? 0) * 100)),
+        resetTime: weekly?.reset_time || fiveHour?.reset_time || model?.reset_time || anyWeekly?.reset_time,
         isWeeklyConstrained: !!weekly,
         weeklyResetTime: weekly?.reset_time,
     };

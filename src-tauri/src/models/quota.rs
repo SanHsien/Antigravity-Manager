@@ -43,6 +43,13 @@ impl QuotaBucket {
         (normal_start <= start && start <= now && now < end).then_some((start, end))
     }
 
+    /// Empty and still waiting for its reset.
+    pub(crate) fn is_exhausted(&self, now: i64) -> bool {
+        self.remaining_fraction <= 0.001
+            && chrono::DateTime::parse_from_rfc3339(&self.reset_time)
+                .is_ok_and(|reset| reset.timestamp() > now)
+    }
+
     /// Called only for a newer observation of the same bucket by the existing merge.
     pub(crate) fn retain_cycle_boundary(&mut self, previous: &Self, observed_at: i64) {
         if self.reset_time == previous.reset_time {
@@ -356,5 +363,60 @@ mod tests {
             serde_json::from_str(json).expect("Should deserialize with missing buckets");
         assert_eq!(group.display_name, "Gemini Models");
         assert!(group.buckets.is_empty());
+    }
+    #[test]
+    fn omitted_bucket_is_dropped_unless_it_is_still_exhausted() {
+        let now = chrono::Utc::now();
+        let at = |hours: i64| (now + chrono::Duration::hours(hours)).to_rfc3339();
+        let bucket = |id: &str, fraction: f64, reset: String| {
+            serde_json::json!({"bucket_id": id, "window": id, "remaining_fraction": fraction,
+                "reset_time": reset, "observed_at": 1})
+        };
+        let quota = |groups: serde_json::Value| {
+            let mut quota = QuotaData::new();
+            quota.quota_groups = serde_json::from_value(groups).unwrap();
+            quota
+        };
+        let mut account: crate::models::Account = serde_json::from_value(serde_json::json!({
+            "id": "a", "email": "a@example.test", "created_at": 0, "last_used": 0,
+            "token": {"access_token": "x", "refresh_token": "x", "expires_in": 1,
+                "expiry_timestamp": 1, "token_type": "Bearer"}
+        }))
+        .unwrap();
+        account.update_quota(quota(serde_json::json!([
+            {"display_name": "Gemini Models", "buckets": [
+                bucket("gemini-weekly", 0.63, at(40)), bucket("gemini-5h", 0.95, at(-90))]},
+            {"display_name": "Claude and GPT models", "buckets": [
+                bucket("3p-weekly", 0.0, at(5)), bucket("3p-5h", 0.0, at(-1))]}
+        ])));
+
+        // A failed summary keeps everything.
+        account.update_quota(quota(serde_json::Value::Null));
+        assert_eq!(
+            account
+                .quota
+                .as_ref()
+                .unwrap()
+                .quota_groups
+                .as_ref()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // A successful one without them keeps only the bucket that is still exhausted.
+        account.update_quota(quota(serde_json::json!([
+            {"display_name": "Other", "buckets": [bucket("other", 1.0, at(1))]}
+        ])));
+        let ids: Vec<_> = account
+            .quota
+            .unwrap()
+            .quota_groups
+            .unwrap()
+            .into_iter()
+            .flat_map(|g| g.buckets)
+            .map(|b| b.bucket_id)
+            .collect();
+        assert_eq!(ids, ["other", "3p-weekly"]);
     }
 }

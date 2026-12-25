@@ -302,28 +302,10 @@ pub fn update_tray_menus(app: &tauri::AppHandle) {
                     if q.is_forbidden {
                         menu_lines.push(format!("🚫 {}", texts.forbidden));
                     } else {
-                        // Extract the 3 specified models
-                        let mut gemini_high = 0;
-                        let mut gemini_image = 0;
-                        let mut claude = 0;
-
-                        // Use strict matching, consistent with frontend
-                        for m in q.models {
-                            let name = m.name.to_lowercase();
-                            if name == "gemini-3.1-pro-high" || name == "gemini-3-pro-high" {
-                                gemini_high = m.percentage;
-                            }
-                            if name == "gemini-3.1-flash-image" || name == "gemini-3-pro-image" {
-                                gemini_image = m.percentage;
-                            }
-                            if name == "claude-sonnet-4-6" || name == "claude-sonnet-4-5" {
-                                claude = m.percentage;
-                            }
+                        menu_lines = quota_lines(&q);
+                        if menu_lines.is_empty() {
+                            menu_lines.push(texts.unknown_quota.clone());
                         }
-
-                        menu_lines.push(format!("Gemini High: {}%", gemini_high));
-                        menu_lines.push(format!("Gemini Image: {}%", gemini_image));
-                        menu_lines.push(format!("Claude 4.5: {}%", claude));
                     }
                 } else {
                     menu_lines.push(texts.unknown_quota.clone());
@@ -420,4 +402,54 @@ pub fn update_tray_menus(app: &tauri::AppHandle) {
             }
         }
     });
+}
+
+/// One line per quota group. Models in a group share one quota, so no model ids are needed here
+/// (hard-coded ids showed 0% once those models were retired).
+fn quota_lines(quota: &crate::models::QuotaData) -> Vec<String> {
+    let mut groups: Vec<_> = quota.quota_groups.iter().flatten().collect();
+    groups.sort_by_key(|g| !g.display_name.starts_with("Gemini"));
+    groups
+        .into_iter()
+        .filter_map(|group| {
+            let part = |label: &str, needle: &str| {
+                let bucket = group
+                    .buckets
+                    .iter()
+                    .find(|b| b.window.contains(needle) || b.bucket_id.contains(needle))?;
+                let percentage = (bucket.remaining_fraction * 100.0).round();
+                Some(format!("{label} {percentage}%"))
+            };
+            let parts: Vec<_> = [part("5h", "5h"), part("7d", "week")]
+                .into_iter()
+                .flatten()
+                .collect();
+            let name = group.display_name.replace("Claude and GPT", "Claude/GPT");
+            let name = name.trim_end_matches(" Models").trim_end_matches(" models");
+            (!parts.is_empty()).then(|| format!("{name}: {}", parts.join(" · ")))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn quota_lines_show_each_group_with_both_windows() {
+        let mut quota = crate::models::QuotaData::new();
+        assert!(super::quota_lines(&quota).is_empty());
+        let bucket = |id: &str, window: &str, value: f64| {
+            serde_json::json!({"bucket_id": id, "window": window, "remaining_fraction": value,
+                "reset_time": ""})
+        };
+        quota.quota_groups = serde_json::from_value(serde_json::json!([
+            {"display_name": "Claude and GPT models", "buckets": [bucket("3p-weekly", "weekly", 0.0)]},
+            {"display_name": "Gemini Models", "buckets": [
+                bucket("gemini-weekly", "weekly", 0.4514), bucket("gemini-5h", "5h", 0.0)]}
+        ]))
+        .unwrap();
+        assert_eq!(
+            super::quota_lines(&quota),
+            ["Gemini: 5h 0% · 7d 45%", "Claude/GPT: 7d 0%"]
+        );
+    }
 }

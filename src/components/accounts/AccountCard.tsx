@@ -5,10 +5,11 @@ import { cn } from '../../utils/cn';
 import { useTranslation } from 'react-i18next';
 import { useConfigStore } from '../../stores/useConfigStore';
 import { QuotaItem } from './QuotaItem';
-import { MODEL_CONFIG, sortModels, getModelProtectionKey, resolveQuotaModels, ensurePinnedImageSelector } from '../../config/modelConfig';
+import { MODEL_CONFIG, sortModels, getModelProtectionKey, resolveQuotaModels } from '../../config/modelConfig';
 import { getValidationBlockedStatusLabel } from './accountValidationStatus';
 import { getLiveLimitForModel } from '../../utils/liveLimit';
 import { getModelQuotaDisplay } from '../../utils/quotaDisplay';
+import { isPinAvailable } from '../../utils/pinnedQuota';
 
 interface AccountCardProps {
     account: Account;
@@ -90,7 +91,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, is
             };
         }) || [];
 
-        let models: typeof accountModels;
+        let models: (Omit<typeof accountModels[number], 'data'> & { data: ModelQuota | undefined })[];
 
         if (showAllQuotas) {
             models = accountModels;
@@ -100,14 +101,14 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, is
             if (pinned && pinned.length > 0) {
                 const selections = resolveQuotaModels(
                     accountModels.map(m => m.data),
-                    ensurePinnedImageSelector(pinned),
+                    pinned,
                 );
                 models = selections
                     .map(sel => sel.model ? accountModels.find(am => am.data === sel.model) : undefined)
                     .filter((m): m is typeof accountModels[number] => m !== undefined);
                 // 也保留无配额数据的 pinned 模型（显示 0%）
                 for (const sel of selections) {
-                    if (!sel.model) {
+                    if (!sel.model && isPinAvailable(sel.selectorId, account.quota)) {
                         const selectorConfig = MODEL_CONFIG[sel.selectorId.toLowerCase()];
                         if (selectorConfig) {
                             models = [...models, {
@@ -115,7 +116,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, is
                                 label: selectorConfig.shortLabel || selectorConfig.label,
                                 protectedKey: selectorConfig.protectedKey,
                                 Icon: selectorConfig.Icon,
-                                data: { name: sel.selectorId, percentage: 0 } as ModelQuota,
+                                data: undefined,
                             }];
                         }
                     }
@@ -123,7 +124,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, is
             } else {
                 // Default fallback: show known default models, plus we show all dynamic pinned models
                 // 暂时退化：如果没有 config 就不阻拦了？不，没有 pinned 就显示内置+有 display_name 的。
-                models = accountModels.filter(m => DEFAULT_MODELS.some(d => d.id === m.id) || m.data.display_name);
+                models = accountModels.filter(m => DEFAULT_MODELS.some(d => d.id === m.id) || m.data?.display_name);
             }
         }
 

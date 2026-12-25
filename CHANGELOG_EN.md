@@ -3,6 +3,11 @@
 > Complete version history for Antigravity Tools. Return to project home at [README_EN.md](README_EN.md).
 
 *   **Version History**:
+    *   **v5.0.2 (2026-12-25)**:
+        -   **[Quota display]** Gemini quota of PRO accounts no longer sticks at an old value: when the cloud leaves it out, it is read from the official Antigravity app signed in to the same account on this machine; without it, nothing is shown (REVIEW section 43).
+        -   **[Models shown]** The current-account card and the mini window follow the "pinned models" setting; adds Helium, Neon, Carbon and Claude Opus/Sonnet 5.5. An image model is no longer forced in.
+        -   **[Tray]** The menu lists the 5-hour and weekly quota of each group instead of 0% for retired models.
+        -   **[Upstream v5.0.8]** Adopts six fixes (REVIEW section 42).
     *   **v5.0.1 (2026-12-22)**:
         -   **[Account switching on Antigravity 2.40+]** Switching writes and reads back `gemini:antigravity-unified`; "current" and the dashboard greeting follow the account actually signed in to Antigravity (upstream's per-client detection).
         -   **[Wrongly locked accounts]** Ports upstream's lock classification, recovery and ban probe; the probe only uses models the account has, a Sandbox HTML 403 no longer marks an account forbidden, and wrongly locked accounts unlock on refresh.

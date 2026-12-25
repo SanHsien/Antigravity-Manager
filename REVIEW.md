@@ -1937,3 +1937,20 @@ axum 抽取出的那一份 `Value`（上例 175.6 MB）不在這次修改範圍�
 - 完整測試 1096 項通過 1095 項。`test_scenario_performance_impact` 要求每次檢查低於 5 毫秒，本機量到 15.6 毫秒；相關程式本次沒有修改，`4dda470c` 的 CI 通過這一項。
 
 **本機可以編譯完整 crate**：先前各節寫的「本機缺 cmake／NASM」已不成立。需要三樣：Visual Studio Build Tools 內附的 cmake、NASM，以及 `LIBCLANG_PATH` 指到 `libclang.dll`（可用 `pip install libclang` 裝在獨立虛擬環境取得）。
+
+### 43. 2026-12-25 額度顯示與實際不符
+
+**本 fork 修復紀錄**　2026-12-25，與本節同一個提交。維護者回報帳號剩餘額度不符，實機對照後修正。
+
+| 問題 | 原因 | 修正 |
+|---|---|---|
+| PRO 帳號顯示 Gemini 5 小時剩 95%、每週剩 63%，實際是 0% 與 45% | 2026-12-21 起，雲端 `retrieveUserQuotaSummary` 對 PRO 帳號不再回傳「Gemini Models」這一組；`update_quota` 一直沿用最後一次的舊值 | 缺這一組時，改向本機已登入同一帳號的官方 Antigravity 讀取（`modules/local_quota.rs`）。讀不到就不顯示，不再沿用舊值；仍在等重置的耗盡額度例外，因為熔斷判斷要用 |
+| 系統匣選單的 Gemini High、Claude 固定顯示 0% | 寫死已下架的模型名稱 | 改列各額度組的 5 小時與每週剩餘 |
+| 儀表板的 Gemini 可用配額顯示 0% | 只找 Pro 模型，帳號清單已沒有 | 找不到時改用 Flash，兩者共用同一組額度 |
+| 沒釘選的繪圖模型一定會出現；目前帳號卡片與迷你視窗不理會釘選設定 | `ensurePinnedImageSelector` 強制補上；兩個畫面各自寫死類別 | 移除強制補上，兩個畫面都照釘選清單顯示。預設改為 Helium、Neon、Carbon、Claude Opus 5.5 與 3.8 Flash |
+
+- 對照測試：同一個 PRO 帳號，分別更換用戶端版本與 `X-Aicode-Account-Track: consumer` 標頭，四種組合都不回傳 Gemini 組，因此不是上游 `cc46f79b`（#4357）的問題。上游改用官方 Hub 的識別字串；本 fork 維持先前決定（`c7293de1`、`250559d9`），不冒充官方用戶端。
+- 限制：只有官方 Antigravity 開著、而且登入同一個帳號時，才補得到 PRO 的 Gemini 額度。
+- `proto3` 省略零值時按 0 處理，做法參考上游 `8d611dbc`（#4048）的 `parse_quota_summary_bucket`。
+- `getModelDisplayName` 已無人使用，連同四項早已失敗的測試一起移除。
+- 驗證：完整後端測試 1100 項通過 1099 項，未過的 `test_scenario_performance_impact` 與第 42 節記錄的本機速度限制相同。`live_app_reports_the_gemini_group` 對執行中的官方 Antigravity 實測讀到每週與 5 小時兩個數值（預設略過，需手動執行）。

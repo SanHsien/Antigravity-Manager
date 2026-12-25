@@ -65,35 +65,6 @@ struct DeprecatedModelInfo {
     new_model_id: String,
 }
 
-// ---- retrieveUserQuotaSummary 响应反序列化结构 ----
-
-#[derive(Debug, Deserialize)]
-struct QuotaSummaryResponse {
-    groups: Vec<QuotaSummaryGroup>,
-}
-
-#[derive(Debug, Deserialize)]
-struct QuotaSummaryGroup {
-    #[serde(rename = "displayName")]
-    display_name: Option<String>,
-    description: Option<String>,
-    buckets: Vec<QuotaSummaryBucket>,
-}
-
-#[derive(Debug, Deserialize)]
-struct QuotaSummaryBucket {
-    #[serde(rename = "bucketId")]
-    bucket_id: Option<String>,
-    window: Option<String>,
-    #[serde(rename = "remainingFraction")]
-    remaining_fraction: Option<f64>,
-    #[serde(rename = "resetTime")]
-    reset_time: Option<String>,
-    #[serde(rename = "displayName")]
-    display_name: Option<String>,
-    description: Option<String>,
-}
-
 #[derive(Debug, Deserialize)]
 struct LoadProjectResponse {
     #[serde(rename = "cloudaicompanionProject")]
@@ -484,6 +455,7 @@ pub async fn fetch_quota_with_cache(
                 let quota_groups =
                     fetch_quota_summary(access_token, email, project_id.as_deref(), account_id)
                         .await;
+                let quota_groups = crate::modules::local_quota::complete(quota_groups, email).await;
 
                 // [FIX #3426] Fuse real bucket quotas into models so UI doesn't show fake 100%
                 if let Some(ref groups) = quota_groups {
@@ -619,7 +591,7 @@ async fn fetch_quota_summary(
                     continue;
                 }
 
-                let summary: QuotaSummaryResponse = match response.json().await {
+                let summary: serde_json::Value = match response.json().await {
                     Ok(s) => s,
                     Err(e) => {
                         crate::modules::logger::log_warn(&format!(
@@ -629,32 +601,17 @@ async fn fetch_quota_summary(
                         return None;
                     }
                 };
-
-                let groups: Vec<crate::models::quota::QuotaGroup> = summary
-                    .groups
-                    .into_iter()
-                    .map(|g| crate::models::quota::QuotaGroup {
-                        display_name: g.display_name.unwrap_or_default(),
-                        description: g.description,
-                        buckets: g
-                            .buckets
-                            .into_iter()
-                            .filter_map(|b| {
-                                Some(crate::models::quota::QuotaBucket {
-                                    bucket_id: b.bucket_id.unwrap_or_default(),
-                                    window: b.window.unwrap_or_default(),
-                                    remaining_fraction: b.remaining_fraction?,
-                                    reset_time: b.reset_time.unwrap_or_default(),
-                                    observed_at: Some(chrono::Utc::now().timestamp_millis()),
-                                    cycle_start: None,
-                                    cycle_tokens: None,
-                                    display_name: b.display_name,
-                                    description: b.description,
-                                })
-                            })
-                            .collect(),
-                    })
-                    .collect();
+                if !summary["groups"].is_array() {
+                    crate::modules::logger::log_warn(&format!(
+                        "QuotaSummary for {} has no groups",
+                        email
+                    ));
+                    return None;
+                }
+                let groups = crate::modules::local_quota::parse_groups(
+                    &summary,
+                    chrono::Utc::now().timestamp_millis(),
+                );
 
                 tracing::debug!("[{}] QuotaSummary fetched {} groups", email, groups.len());
                 return Some(groups);
