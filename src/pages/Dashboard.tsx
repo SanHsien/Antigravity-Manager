@@ -80,8 +80,7 @@ function Dashboard() {
         const getWeeklyQuota = (a: Account, modelKey: 'gemini-pro' | 'gemini-image' | 'claude'): number | null =>
             getGroupWindowPercentage(a.quota?.quota_groups, modelKey === 'claude' ? 'claude' : 'gemini', 'weekly');
 
-        // The quota groups are authoritative: free accounts have a Claude quota without listing any
-        // Claude model, and some of them only have a weekly window.
+        // The quota groups are authoritative; some accounts only have a weekly window.
         const get5hQuota = (a: Account, modelKey: 'gemini-pro' | 'gemini-image' | 'claude'): number | null => {
             const models = a.quota?.models;
             const model = modelKey === 'gemini-image' ? findImageQuotaModel(models)
@@ -107,6 +106,8 @@ function Dashboard() {
             for (const a of pool) {
                 const q5h = get5hQuota(a, modelKey);
                 const qWeekly = getWeeklyQuota(a, modelKey);
+                // Not offered to this account (Claude on free accounts): leave it out of the average.
+                if (q5h === null && qWeekly === null) continue;
 
                 if (q5h !== null && q5h >= 0) {
                     sum5h += q5h;

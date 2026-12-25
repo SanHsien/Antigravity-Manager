@@ -12,12 +12,16 @@ export const DEFAULT_PINNED_MODELS = [
 ];
 
 /**
+ * Free accounts are offered no Claude model; the backend then drops their Claude quota group.
  * The cloud does not list Gemini 4 models per account, only in the description of their quota
  * group. Without a model entry, such a pin is shown only when that description names it, so an
  * account that cannot use the model does not get a made-up percentage.
  */
 export function isPinAvailable(selectorId: string, quota: QuotaData | undefined): boolean {
     const codename = /^gemini-4-([a-z]+)/.exec(selectorId.toLowerCase())?.[1];
+    if (categorizeModel(selectorId) === 'claude') {
+        return getGroupWindowPercentage(quota?.quota_groups, 'claude', 'weekly') !== null;
+    }
     if (!codename) return true;
     return (quota?.quota_groups || []).some(group =>
         new RegExp(`\\bgemini ${codename}\\b`, 'i').test(group.description || ''));
@@ -39,10 +43,7 @@ export function getPinnedQuotaRows(
 ): PinnedQuotaRow[] {
     return resolveQuotaModels(quota?.models, pins?.length ? pins : DEFAULT_PINNED_MODELS)
         .filter(({ selectorId, model }) => model
-            || (/^gemini-4-/i.test(selectorId) && isPinAvailable(selectorId, quota))
-            // Free accounts have a Claude quota group but list no Claude model.
-            || (categorizeModel(selectorId) === 'claude'
-                && getGroupWindowPercentage(quota?.quota_groups, 'claude', 'weekly') !== null))
+            || (/^gemini-4-|^claude/i.test(selectorId) && isPinAvailable(selectorId, quota)))
         .map(({ selectorId, model }) => {
             const id = model?.name ?? selectorId;
             const { percentage, resetTime } = getModelQuotaDisplay(id, model, quota?.quota_groups);
