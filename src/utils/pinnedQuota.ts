@@ -1,6 +1,6 @@
 import type { QuotaData } from '../types/account';
 import { categorizeModel, resolveQuotaModels } from './modelCategory';
-import { getModelQuotaDisplay } from './quotaDisplay';
+import { getGroupWindowPercentage, getModelQuotaDisplay } from './quotaDisplay';
 
 /** Shown until the user pins models in Settings. Models of one family share a quota. */
 export const DEFAULT_PINNED_MODELS = [
@@ -39,7 +39,10 @@ export function getPinnedQuotaRows(
 ): PinnedQuotaRow[] {
     return resolveQuotaModels(quota?.models, pins?.length ? pins : DEFAULT_PINNED_MODELS)
         .filter(({ selectorId, model }) => model
-            || (/^gemini-4-/i.test(selectorId) && isPinAvailable(selectorId, quota)))
+            || (/^gemini-4-/i.test(selectorId) && isPinAvailable(selectorId, quota))
+            // Free accounts have a Claude quota group but list no Claude model.
+            || (categorizeModel(selectorId) === 'claude'
+                && getGroupWindowPercentage(quota?.quota_groups, 'claude', 'weekly') !== null))
         .map(({ selectorId, model }) => {
             const id = model?.name ?? selectorId;
             const { percentage, resetTime } = getModelQuotaDisplay(id, model, quota?.quota_groups);

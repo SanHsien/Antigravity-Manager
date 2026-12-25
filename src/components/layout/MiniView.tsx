@@ -10,6 +10,7 @@ import clsx from 'clsx';
 import { formatTimeRemaining, formatCompactNumber } from '../../utils/format';
 import { enterMiniMode, exitMiniMode } from '../../utils/windowManager';
 import { getModelConfig } from '../../config/modelConfig';
+import { resolveActiveClientAccount } from '../../utils/dashboardGreeting';
 import { getPinnedQuotaRows, type PinnedQuotaRow } from '../../utils/pinnedQuota';
 import { getVersion } from '@tauri-apps/api/app';
 import { listen } from '@tauri-apps/api/event';
@@ -29,7 +30,8 @@ interface ProxyRequestLog {
 
 export default function MiniView() {
     const { setMiniView } = useViewStore();
-    const { currentAccount, refreshQuota, fetchCurrentAccount } = useAccountStore();
+    const { accounts, activeClients, currentAccount: recordedAccount, refreshQuota, fetchCurrentAccount } = useAccountStore();
+    const currentAccount = resolveActiveClientAccount('classic', accounts, activeClients, recordedAccount);
     const { config } = useConfigStore();
     const { t } = useTranslation();
     const [isRefreshing, setIsRefreshing] = useState(false);
@@ -72,7 +74,7 @@ export default function MiniView() {
                 }
             } else {
                 // Fallback for web mode if needed, or import from package.json
-                setAppVersion('5.0.3');
+                setAppVersion('5.0.4');
             }
         };
         fetchVersion();

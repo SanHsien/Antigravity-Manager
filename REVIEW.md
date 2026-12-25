@@ -1955,3 +1955,4 @@ axum 抽取出的那一份 `Value`（上例 175.6 MB）不在這次修改範圍�
 - `getModelDisplayName` 已無人使用，連同四項早已失敗的測試一起移除。
 - 驗證：完整後端測試 1100 項通過 1099 項，未過的 `test_scenario_performance_impact` 與第 42 節記錄的本機速度限制相同。`live_app_reports_the_gemini_group` 對執行中的官方 Antigravity 實測讀到每週與 5 小時兩個數值（預設略過，需手動執行）。
 - v5.0.3 補修：安裝 5.0.2 後實機核對，儀表板「Claude 可用配額」顯示 0%，但三個免費帳號的 Claude 額度組都是 100%。原因是免費帳號的模型清單沒有 Claude，`get5hQuota` 只看模型清單。改為先讀額度組的 5 小時桶，再讀模型，最後讀每週桶；讀取函式與 `BestAccounts` 共用（`getGroupWindowPercentage`）。免費帳號實際能否呼叫 Claude 未測試，數字以雲端回報為準。
+- v5.0.4 補修：維護者在 Antigravity 內換到免費帳號後，儀表板已跟著換，迷你視窗仍顯示先前的 PRO 帳號（實機看到），系統匣選單是同樣寫法。兩者原本讀 `current_account_id`，它只在本工具切換帳號時更新。改用儀表板既有的實際登入偵測（`detect_active_clients_status`），偵測不到才退回紀錄。

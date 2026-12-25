@@ -195,6 +195,9 @@ test('pinned rows: a Gemini 4 pin uses its group quota, only when the account ha
     assertEqual(rows[0].resetTime, later);
     assertEqual(getPinnedQuotaRows(free, undefined, label).map(r => `${r.id}=${r.percentage}`).join(), 'gemini-3-flash=45');
     assertEqual(getPinnedQuotaRows(undefined, undefined, label).length, 0);
+    const claudeGroup = { display_name: 'Claude and GPT models', buckets: [{ bucket_id: '3p-weekly', window: 'weekly', remaining_fraction: 1, reset_time: later }] };
+    assertEqual(getPinnedQuotaRows({ ...free, quota_groups: [...free.quota_groups, claudeGroup] }, undefined, label)
+        .map(r => `${r.id}=${r.percentage}`).join(), 'claude-opus-5-5-medium=100,gemini-3-flash=45');
     assertEqual(isPinAvailable('claude-opus-5-5-medium', free), true);
     assertEqual(getModelQuotaDisplay('gemini-4-neon', undefined, quota('', [weekly]).quota_groups).percentage, 45);
 });

@@ -177,7 +177,7 @@ pub fn create_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 "refresh_curr" => {
                     // Execute refresh asynchronously
                     tauri::async_runtime::spawn(async move {
-                        if let Ok(Some(account_id)) = modules::get_current_account_id() {
+                        if let Some(account_id) = displayed_account_id().await {
                             // Notify frontend to start
                             let _ = app_handle.emit("tray://refresh-current", ());
 
@@ -213,7 +213,7 @@ pub fn create_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                                 return;
                             }
 
-                            let current_id = modules::get_current_account_id().unwrap_or(None);
+                            let current_id = displayed_account_id().await;
                             let next_account = if let Some(curr) = current_id {
                                 let idx = accounts.iter().position(|a| a.id == curr).unwrap_or(0);
                                 let next_idx = (idx + 1) % accounts.len();
@@ -281,6 +281,20 @@ pub fn create_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 }
 
 /// Helper function to update tray menu
+/// The account Antigravity is signed in to. The recorded id only changes when this app switches
+/// accounts, so it goes stale once the user switches inside Antigravity.
+async fn displayed_account_id() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        modules::account::detect_active_clients_status()
+            .ok()
+            .and_then(|status| status.classic_account_id)
+            .or_else(|| modules::get_current_account_id().ok().flatten())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 pub fn update_tray_menus(app: &tauri::AppHandle) {
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -289,7 +303,7 @@ pub fn update_tray_menus(app: &tauri::AppHandle) {
         let texts = modules::i18n::get_tray_texts(&config.language);
 
         // Get current account info
-        let current = modules::get_current_account_id().unwrap_or(None);
+        let current = displayed_account_id().await;
 
         let mut menu_lines = Vec::new();
         let mut user_text = format!("{}: {}", texts.current, texts.no_account);
