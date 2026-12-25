@@ -26,3 +26,19 @@ export function getModelQuotaDisplay(modelId: string, model: ModelQuota | undefi
         weeklyResetTime: weekly?.reset_time,
     };
 }
+
+/** Remaining percentage of one quota window of the Gemini or the Claude/GPT group, or null. */
+export function getGroupWindowPercentage(
+    groups: QuotaGroup[] | undefined,
+    category: 'gemini' | 'claude',
+    window: '5h' | 'weekly',
+): number | null {
+    for (const group of groups || []) {
+        const isThirdParty = /claude|gpt|3p/i.test(group.display_name || '');
+        if (isThirdParty !== (category === 'claude')) continue;
+        const bucket = group.buckets?.find(b =>
+            (window === 'weekly' ? /week|7d/i : /5h|hour/i).test(`${b.window} ${b.bucket_id}`));
+        if (typeof bucket?.remaining_fraction === 'number') return Math.round(bucket.remaining_fraction * 100);
+    }
+    return null;
+}

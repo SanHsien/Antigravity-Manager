@@ -3,6 +3,8 @@
 > 完整版本历史记录。返回项目主页请查看 [README.md](README.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.3 (2026-12-25)**:
+        -   **[儀表板]** 「Claude 可用配額」不再因為免費帳號沒列出 Claude 模型就顯示 0%，改讀額度組，與推薦帳號用同一份資料（REVIEW 第 43 節）。
     *   **v5.0.2 (2026-12-25)**:
         -   **[額度顯示]** PRO 帳號的 Gemini 額度不再停在舊數字：雲端沒回傳時，改讀本機已登入同一帳號的官方 Antigravity；讀不到就不顯示（REVIEW 第 43 節）。
         -   **[顯示的模型]** 儀表板的目前帳號與迷你視窗改照「釘選模型」設定顯示，新增 Helium、Neon、Carbon、Claude Opus／Sonnet 5.5；不再強制加入繪圖模型。
