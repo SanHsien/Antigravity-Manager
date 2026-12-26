@@ -43,3 +43,9 @@
 - 做法：三份常數同步改寫兩句；兩個 handler 常數改 `pub(crate)`，`wrapper.rs` 加 `context_summary_prompt_copies_match_and_promise_no_private_section` 釘住三份相同、不含 `scratchpad`／`private`。本機沒有 MSVC linker，Rust 測試靠 CI 的 `Test whole lib`。
 - 刻意不做：稽核同時 flag 壓縮後歷史以 assistant 確認句結尾（`claude.rs` forked_messages）。下游走 Gemini 協定，沒有證據會被當成 prefill 報錯，不改。
 - 重審條件：上游 PR #3898（移除 Layer-3 壓縮）合併時，以上游為準、丟掉本差異。
+
+## 2026-12-26：CI 只在 Windows 跑
+
+維護者只使用 Windows（2026-12-22 決定不維護 macOS 與 Linux）。`Build Frontend` 改在 Windows 跑，和實際建置桌面版的平台一致。
+
+**重審條件**：要在 Linux 或 macOS 上實際使用時。
