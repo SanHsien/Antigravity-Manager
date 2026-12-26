@@ -145,6 +145,50 @@ class TicketTruncation(PatchedCase):
         self.set_gh(lambda args: completed("", 1, "HTTP 502") if "cursor=100" in args else gh(args))
         self.assertIsNone(check.collect_new_tickets({"repo": "r"}, "pr"))
 
+    def pr_pages(self, *pages):
+        """Serve explicit ``(number, second)`` pages; returns the list of calls made."""
+        calls = []
+
+        def run(args):
+            if args[:2] != ["api", "graphql"]:
+                return completed("[]")
+            calls.append(args)
+            index = int(
+                next((arg.split("=", 1)[1] for arg in args if arg.startswith("cursor=")), "0")
+            )
+            more = index + 1 < len(pages)
+            connection = {
+                "nodes": [
+                    {"number": n, "title": str(n), "createdAt": f"2026-12-23T12:22:{second:02}Z"}
+                    for n, second in pages[index]
+                ],
+                "pageInfo": {"hasNextPage": more, "endCursor": str(index + 1) if more else None},
+            }
+            return completed(json.dumps({"data": {"repository": {"pullRequests": connection}}}))
+
+        self.set_gh(run)
+        return calls
+
+    def test_pull_requests_opened_in_the_same_second_may_come_in_either_order(self):
+        """affaan-m/ECC #4486 and #4487: a complete listing was reported as unreadable."""
+        self.pr_pages([(9, 30), (7, 20), (8, 20), (6, 10)])
+        scan = check.collect_new_tickets({"repo": "r", "reviewed_pr_through": 6}, "pr")
+        self.assertTrue(scan.complete)
+        self.assertEqual([i["number"] for i in scan.items], [7, 8, 9])
+
+    def test_a_number_out_of_order_across_seconds_is_still_unreadable(self):
+        for rows in ([(7, 30), (9, 20)], [(9, 20), (9, 20)]):
+            with self.subTest(rows=rows):
+                self.pr_pages(rows)
+                self.assertIsNone(check.collect_new_tickets({"repo": "r"}, "pr"))
+
+    def test_a_watermark_tied_with_the_page_end_reads_the_next_page(self):
+        calls = self.pr_pages([(9, 30), (7, 20)], [(8, 20), (6, 10)], [(5, 5)])
+        scan = check.collect_new_tickets({"repo": "r", "reviewed_pr_through": 7}, "pr")
+        self.assertEqual([i["number"] for i in scan.items], [8, 9])
+        self.assertTrue(scan.complete)
+        self.assertEqual(len(calls), 2)
+
     def test_listing_that_hits_the_cap_is_reported_incomplete_never_clean(self):
         """The rea reproduction: ~2300 unreviewed numbers behind a 1000-item gh cap."""
         self.set_gh(fake_gh(prs=range(1, 2301)))
