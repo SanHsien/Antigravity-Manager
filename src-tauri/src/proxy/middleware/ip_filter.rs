@@ -196,43 +196,27 @@ pub fn normalize_ip_str(raw: &str) -> String {
     clean.to_string()
 }
 
-/// 从请求中提取客户端 IP（支持 X-Forwarded-For, X-Real-IP, ConnectInfo，并自动规范化 IPv4/IPv6）
+/// 从请求中提取客户端 IP，并规范化 IPv4/IPv6。
+///
+/// X-Forwarded-For／X-Real-IP 是用戶端可以自己填的，只有 TCP 連線來自本機（反向代理或通道
+/// 跑在同一台）時才採信；直接連進來的區網用戶端一律用真正的連線 IP，否則黑白名單形同虛設。
 pub fn extract_client_ip(request: &Request) -> Option<String> {
-    // 1. 优先从 X-Forwarded-For 提取 (取第一个 IP)
-    let raw = request
-        .headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').next().unwrap_or(s).trim())
-        .or_else(|| {
-            // 2. 备选从 X-Real-IP 提取
-            request
-                .headers()
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim())
-        });
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0);
 
-    if let Some(ip_str) = raw {
-        if !ip_str.is_empty() {
-            return Some(normalize_ip_str(ip_str));
+    if peer.is_none_or(super::internal::is_loopback_peer) {
+        let forwarded = ["x-forwarded-for", "x-real-ip"]
+            .iter()
+            .find_map(|name| request.headers().get(*name)?.to_str().ok())
+            .map(|value| normalize_ip_str(value.split(',').next().unwrap_or(value).trim()));
+        if let Some(ip) = forwarded.filter(|ip| ip.parse::<std::net::IpAddr>().is_ok()) {
+            return Some(ip);
         }
     }
 
-    // 3. 最后尝试从 ConnectInfo 获取 (TCP 连接 IP)
-    request
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|info| match info.0.ip() {
-            std::net::IpAddr::V6(v6) => {
-                if let Some(v4) = v6.to_ipv4_mapped() {
-                    v4.to_string()
-                } else {
-                    v6.to_string()
-                }
-            }
-            std::net::IpAddr::V4(v4) => v4.to_string(),
-        })
+    peer.map(|peer| normalize_ip_str(&peer.ip().to_string()))
 }
 
 /// 创建被封禁的响应
@@ -270,5 +254,25 @@ mod tests {
             normalize_ip_str("2409:8a55:a21:2e60:2e2:69ff:fe17:95cb"),
             "2409:8a55:a21:2e60:2e2:69ff:fe17:95cb"
         );
+    }
+
+    #[test]
+    fn only_a_local_proxy_can_name_the_client_ip() {
+        let ip = |peer: &str, header: &str, value: &str| {
+            let mut request = Request::builder()
+                .header(header, value)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                peer.parse::<std::net::SocketAddr>().unwrap(),
+            ));
+            extract_client_ip(&request).unwrap()
+        };
+
+        for header in ["x-forwarded-for", "x-real-ip"] {
+            assert_eq!(ip("192.168.1.50:5000", header, "127.0.0.1"), "192.168.1.50");
+            assert_eq!(ip("127.0.0.1:5000", header, "203.0.113.9"), "203.0.113.9");
+            assert_eq!(ip("127.0.0.1:5000", header, "not-an-ip"), "127.0.0.1");
+        }
     }
 }

@@ -90,9 +90,15 @@ pub fn video_part_from_source(src: &str, declared_mime: Option<&str>) -> Option<
         return Some(json!({ "fileData": { "fileUri": src, "mimeType": mime } }));
     }
 
-    // 3) 本地文件 (file:// 或普通路径)
+    // 3) 本地文件 (file:// 或普通路径)，只有直接來自本機的請求可以讀
+    let is_file_uri = src.starts_with("file://");
+    let local_allowed = crate::proxy::middleware::local_media::local_files_allowed();
+    if is_file_uri && !local_allowed {
+        tracing::warn!("[Video] Refused a local file path from a remote client");
+        return None;
+    }
     let looks_like_path =
-        src.starts_with("file://") || (src.len() < 4096 && Path::new(src).is_file());
+        local_allowed && (is_file_uri || (src.len() < 4096 && Path::new(src).is_file()));
     if looks_like_path {
         let file_path = if let Some(rest) = src.strip_prefix("file://") {
             #[cfg(target_os = "windows")]

@@ -734,21 +734,9 @@ pub async fn monitor_middleware(
 
     let start = Instant::now();
 
-    // Extract client IP from headers (X-Forwarded-For or X-Real-IP)
-    // IMPORTANT: Extract from Request headers, not Response headers (since we want the client's IP)
-    // Note: We need to do this BEFORE consuming the request body if possible, or extract it from the original request
-    let client_ip = request
-        .headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').next().unwrap_or(s).trim().to_string())
-        .or_else(|| {
-            request
-                .headers()
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string())
-        });
+    // Before the request is consumed; same rule as the IP filter, so logs show the address
+    // that was actually checked.
+    let client_ip = crate::proxy::middleware::ip_filter::extract_client_ip(&request);
 
     // Tenant the authentication layer stamped for this request (the credential it actually
     // used, including a `?key=` one), needed later to rebuild the full `store_key` of the

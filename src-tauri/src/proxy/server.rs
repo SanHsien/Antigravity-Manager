@@ -588,7 +588,7 @@ impl AxumServer {
             body_budget::{body_budget_middleware, max_request_body_bytes, BodyBudget},
             cors_layer,
             internal::internal_loopback_middleware,
-            ip_filter_middleware, monitor_middleware,
+            ip_filter_middleware, local_media_middleware, monitor_middleware,
             origin::origin_guard_middleware,
             service_status_middleware,
         };
@@ -677,6 +677,7 @@ impl AxumServer {
             // 请求: ip_filter -> origin_guard -> auth -> body_budget -> monitor -> handler
             // 响应: handler -> monitor -> body_budget -> auth -> origin_guard -> ip_filter
             // monitor 需要在 auth 之后执行才能获取 UserTokenIdentity
+            .layer(axum::middleware::from_fn(local_media_middleware))
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 monitor_middleware,
@@ -3676,10 +3677,20 @@ async fn admin_get_cli_config_content(
 #[derive(Deserialize)]
 struct OAuthParams {
     code: String,
-    #[allow(dead_code)]
     state: Option<String>,
     #[allow(dead_code)]
     scope: Option<String>,
+}
+
+/// The message can contain text from the provider, so it is always escaped.
+fn oauth_failure_html(message: &str) -> String {
+    let escaped = message
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;");
+    format!("<html><body><h1>Authorization Failed</h1><p>{escaped}</p></body></html>")
 }
 
 async fn handle_oauth_callback(
@@ -3687,6 +3698,14 @@ async fn handle_oauth_callback(
     headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Result<Html<String>, StatusCode> {
+    // Only the login this app started may finish here. Without this check any page could send
+    // the browser to this address and add someone else's account.
+    if !crate::modules::oauth_server::consume_flow_if_state_matches(params.state.as_deref()) {
+        error!("OAuth callback refused: no login in progress or the state does not match");
+        return Ok(Html(oauth_failure_html(
+            "No matching login in progress. Please start the login again from the app.",
+        )));
+    }
     let code = params.code;
 
     // Exchange token
@@ -3712,18 +3731,18 @@ async fn handle_oauth_callback(
                         .await
                     {
                         error!("Failed to add account: {}", e);
-                        return Ok(Html(format!(
-                            r#"<html><body><h1>Authorization Failed</h1><p>Failed to save account: {}</p></body></html>"#,
+                        return Ok(Html(oauth_failure_html(&format!(
+                            "Failed to save account: {}",
                             e
-                        )));
+                        ))));
                     }
                 }
                 Err(e) => {
                     error!("Failed to get user info: {}", e);
-                    return Ok(Html(format!(
-                        r#"<html><body><h1>Authorization Failed</h1><p>Failed to get user info: {}</p></body></html>"#,
+                    return Ok(Html(oauth_failure_html(&format!(
+                        "Failed to get user info: {}",
                         e
-                    )));
+                    ))));
                 }
             }
 
@@ -3789,10 +3808,7 @@ async fn handle_oauth_callback(
         }
         Err(e) => {
             error!("OAuth exchange failed: {}", e);
-            Ok(Html(format!(
-                r#"<html><body><h1>Authorization Failed</h1><p>Error: {}</p></body></html>"#,
-                e
-            )))
+            Ok(Html(oauth_failure_html(&format!("Error: {}", e))))
         }
     }
 }

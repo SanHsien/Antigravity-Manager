@@ -91,6 +91,11 @@ jobs:
           cd src-tauri
           cargo check
 
+      - name: Test request guards (client IP, local files, OAuth callback)
+        run: |
+          cd src-tauri
+          cargo test --locked --lib -- --test-threads=1 proxy::middleware modules::oauth_server
+
       - name: Test Gemini inert protocol padding defense (Windows loader diagnostics)
         shell: pwsh
         run: |

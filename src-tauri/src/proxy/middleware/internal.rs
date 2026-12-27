@@ -96,7 +96,7 @@ pub async fn internal_loopback_middleware(mut request: Request, next: Next) -> R
     next.run(request).await
 }
 
-fn is_loopback_peer(peer: SocketAddr) -> bool {
+pub(crate) fn is_loopback_peer(peer: SocketAddr) -> bool {
     match peer.ip() {
         IpAddr::V4(ip) => ip.is_loopback(),
         IpAddr::V6(ip) => {

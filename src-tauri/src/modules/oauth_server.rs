@@ -374,6 +374,25 @@ pub async fn prepare_oauth_url(
     ensure_oauth_flow_prepared(app_handle, oauth_client_key).await
 }
 
+fn state_matches(expected: &str, received: Option<&str>) -> bool {
+    !expected.trim().is_empty() && received == Some(expected)
+}
+
+/// Finish the active flow if a callback carries its `state`; each flow can be used once.
+/// A callback that does not match leaves the login in progress untouched.
+pub fn consume_flow_if_state_matches(received: Option<&str>) -> bool {
+    let Ok(mut flow) = get_oauth_flow_state().lock() else {
+        return false;
+    };
+    let matches = flow
+        .as_ref()
+        .is_some_and(|active| state_matches(&active.state, received));
+    if matches {
+        *flow = None;
+    }
+    matches
+}
+
 /// Cancel current OAuth flow
 pub fn cancel_oauth_flow() {
     if let Ok(mut state) = get_oauth_flow_state().lock() {
@@ -550,4 +569,26 @@ pub fn prepare_oauth_flow_manually(
     }
 
     Ok((auth_url, code_rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_callback_finishes_only_the_login_it_belongs_to_and_only_once() {
+        assert!(!state_matches("", Some("")));
+        assert!(!state_matches("abc", None));
+
+        let (_, _code_rx) = prepare_oauth_flow_manually(
+            "http://localhost:8045/auth/callback".to_string(),
+            "expected-state".to_string(),
+            None,
+        )
+        .unwrap();
+        assert!(!consume_flow_if_state_matches(None));
+        assert!(!consume_flow_if_state_matches(Some("someone-else")));
+        assert!(consume_flow_if_state_matches(Some("expected-state")));
+        assert!(!consume_flow_if_state_matches(Some("expected-state")));
+    }
 }

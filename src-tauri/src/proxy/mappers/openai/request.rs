@@ -692,6 +692,9 @@ pub fn transform_openai_request_with_session(
                                         parts.push(json!({
                                             "fileData": { "fileUri": &image_url.url, "mimeType": "image/jpeg" }
                                         }));
+                                    } else if !crate::proxy::middleware::local_media::local_files_allowed() {
+                                        tracing::warn!("[OpenAI-Request] Refused a local image path from a remote client");
+                                        parts.push(json!({"text": "[Image: local file access denied]"}));
                                     } else {
                                         // [NEW] 处理本地文件路径 (file:// 或 Windows/Unix 路径)
                                         let file_path = if image_url.url.starts_with("file://") {

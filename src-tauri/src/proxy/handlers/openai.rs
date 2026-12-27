@@ -6260,8 +6260,17 @@ pub async fn handle_responses_websocket(
     // One message is one request: apply the HTTP body limit instead of tungstenite's
     // unrelated defaults (64 MiB per message, 16 MiB per frame).
     let max_bytes = crate::proxy::middleware::body_budget::max_request_body_bytes();
-    crate::proxy::middleware::body_budget::limit_websocket_messages(ws, max_bytes)
-        .on_upgrade(move |socket| handle_websocket_session(socket, headers, state))
+    // The session runs in its own task, so carry the decision made for this request.
+    use crate::proxy::middleware::local_media;
+    let local_files_allowed = local_media::local_files_allowed();
+    crate::proxy::middleware::body_budget::limit_websocket_messages(ws, max_bytes).on_upgrade(
+        move |socket| {
+            local_media::with_local_files(
+                local_files_allowed,
+                handle_websocket_session(socket, headers, state),
+            )
+        },
+    )
 }
 
 async fn handle_websocket_session(mut socket: WebSocket, headers: HeaderMap, state: AppState) {
