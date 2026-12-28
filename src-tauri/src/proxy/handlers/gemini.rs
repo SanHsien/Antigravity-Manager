@@ -496,12 +496,10 @@ pub async fn handle_generate(
 
                 // [FIX #859] Implement peek logic for Gemini stream to prevent 0-token 200 OK
                 let mut first_chunk = None;
-                let mut retry_gemini = false;
+                let mut peek_failure = None;
 
-                // [NEW] 实施双阶段超时：第一阶段为 FirstChunkTimeout (300s / 5min)
-                // 这精准对齐了官方 Worker 在模型冷启动（Initialization）阶段的极度耐心
                 match tokio::time::timeout(
-                    std::time::Duration::from_secs(300),
+                    super::common::first_byte_timeout(),
                     response_stream.next(),
                 )
                 .await
@@ -509,7 +507,7 @@ pub async fn handle_generate(
                     Ok(Some(Ok(bytes))) => {
                         if bytes.is_empty() {
                             tracing::warn!("[Gemini] Empty first chunk received, retrying...");
-                            retry_gemini = true;
+                            peek_failure = Some(StatusCode::BAD_GATEWAY);
                         } else {
                             ttft_ms = upstream_req_start.elapsed().as_micros() as f64 / 1000.0;
                             first_chunk = Some(bytes);
@@ -518,22 +516,22 @@ pub async fn handle_generate(
                     Ok(Some(Err(e))) => {
                         tracing::warn!("[Gemini] Stream error during peek: {}, retrying...", e);
                         last_error = format!("Stream error: {}", e);
-                        retry_gemini = true;
+                        peek_failure = Some(StatusCode::BAD_GATEWAY);
                     }
                     Ok(None) => {
                         tracing::warn!("[Gemini] Stream ended immediately, retrying...");
                         last_error = "Empty response".to_string();
-                        retry_gemini = true;
+                        peek_failure = Some(StatusCode::BAD_GATEWAY);
                     }
                     Err(_) => {
-                        tracing::warn!("[Gemini] First chunk timeout after 300s, retrying...");
+                        tracing::warn!("[Gemini] First chunk timeout, retrying...");
                         last_error = "First chunk timeout".to_string();
-                        retry_gemini = true;
+                        peek_failure = Some(StatusCode::GATEWAY_TIMEOUT);
                     }
                 }
 
-                if retry_gemini {
-                    failure_statuses.record(StatusCode::BAD_GATEWAY);
+                if let Some(status) = peek_failure {
+                    failure_statuses.record(status);
                     continue;
                 }
                 let s_id_for_stream = s_id.clone();

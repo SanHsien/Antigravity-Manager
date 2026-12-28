@@ -2468,16 +2468,13 @@ pub async fn handle_chat_completions(
                 );
 
                 let mut first_data_chunk = None;
-                let mut retry_this_account = false;
+                let mut peek_failure = None;
 
                 // Loop to skip heartbeats during peek
+                let first_data_deadline =
+                    tokio::time::Instant::now() + super::common::first_byte_timeout();
                 loop {
-                    match tokio::time::timeout(
-                        std::time::Duration::from_secs(300),
-                        openai_stream.next(),
-                    )
-                    .await
-                    {
+                    match tokio::time::timeout_at(first_data_deadline, openai_stream.next()).await {
                         Ok(Some(Ok(bytes))) => {
                             if bytes.is_empty() {
                                 continue;
@@ -2494,7 +2491,7 @@ pub async fn handle_chat_completions(
                             if stream_chunk_has_error_event(&bytes) {
                                 tracing::warn!("[OpenAI] Error detected during peek, retrying...");
                                 last_error = "Error event during peek".to_string();
-                                retry_this_account = true;
+                                peek_failure = Some(StatusCode::BAD_GATEWAY);
                                 break;
                             }
 
@@ -2506,7 +2503,7 @@ pub async fn handle_chat_completions(
                         Ok(Some(Err(e))) => {
                             tracing::warn!("[OpenAI] Stream error during peek: {}, retrying...", e);
                             last_error = format!("Stream error during peek: {}", e);
-                            retry_this_account = true;
+                            peek_failure = Some(StatusCode::BAD_GATEWAY);
                             break;
                         }
                         Ok(None) => {
@@ -2514,20 +2511,20 @@ pub async fn handle_chat_completions(
                                 "[OpenAI] Stream ended during peek (Empty Response), retrying..."
                             );
                             last_error = "Empty response stream during peek".to_string();
-                            retry_this_account = true;
+                            peek_failure = Some(StatusCode::BAD_GATEWAY);
                             break;
                         }
                         Err(_) => {
-                            tracing::warn!("[OpenAI] First chunk timeout after 300s, retrying...");
+                            tracing::warn!("[OpenAI] First chunk timeout, retrying...");
                             last_error = "First chunk timeout".to_string();
-                            retry_this_account = true;
+                            peek_failure = Some(StatusCode::GATEWAY_TIMEOUT);
                             break;
                         }
                     }
                 }
 
-                if retry_this_account {
-                    failure_statuses.record(StatusCode::BAD_GATEWAY);
+                if let Some(status) = peek_failure {
+                    failure_statuses.record(status);
                     continue; // Rotate to next account
                 }
                 // Combine first chunk with remaining stream
@@ -4393,14 +4390,13 @@ pub async fn handle_completions(
 
                     // [P1 FIX] Enhanced Peek logic (Reused from above/standard)
                     let mut first_data_chunk = None;
-                    let mut retry_this_account = false;
+                    let mut peek_failure = None;
 
+                    let first_data_deadline =
+                        tokio::time::Instant::now() + super::common::first_byte_timeout();
                     loop {
-                        match tokio::time::timeout(
-                            std::time::Duration::from_secs(60),
-                            openai_stream.next(),
-                        )
-                        .await
+                        match tokio::time::timeout_at(first_data_deadline, openai_stream.next())
+                            .await
                         {
                             Ok(Some(Ok(bytes))) => {
                                 if bytes.is_empty() {
@@ -4414,7 +4410,7 @@ pub async fn handle_completions(
                                 }
                                 if stream_chunk_has_error_event(&bytes) {
                                     last_error = "Error event during peek".to_string();
-                                    retry_this_account = true;
+                                    peek_failure = Some(StatusCode::BAD_GATEWAY);
                                     break;
                                 }
                                 ttft_ms = upstream_req_start.elapsed().as_micros() as f64 / 1000.0;
@@ -4423,24 +4419,24 @@ pub async fn handle_completions(
                             }
                             Ok(Some(Err(e))) => {
                                 last_error = format!("Stream error during peek: {}", e);
-                                retry_this_account = true;
+                                peek_failure = Some(StatusCode::BAD_GATEWAY);
                                 break;
                             }
                             Ok(None) => {
                                 last_error = "Empty response stream".to_string();
-                                retry_this_account = true;
+                                peek_failure = Some(StatusCode::BAD_GATEWAY);
                                 break;
                             }
                             Err(_) => {
                                 last_error = "Timeout waiting for first data".to_string();
-                                retry_this_account = true;
+                                peek_failure = Some(StatusCode::GATEWAY_TIMEOUT);
                                 break;
                             }
                         }
                     }
 
-                    if retry_this_account {
-                        failure_statuses.record(StatusCode::BAD_GATEWAY);
+                    if let Some(status) = peek_failure {
+                        failure_statuses.record(status);
                         continue;
                     }
 
@@ -4540,13 +4536,12 @@ pub async fn handle_completions(
 
                     // Peek Logic (Repeated for safety/correctness on this stream type)
                     let mut first_data_chunk = None;
-                    let mut retry_this_account = false;
+                    let mut peek_failure = None;
+                    let first_data_deadline =
+                        tokio::time::Instant::now() + super::common::first_byte_timeout();
                     loop {
-                        match tokio::time::timeout(
-                            std::time::Duration::from_secs(60),
-                            openai_stream.next(),
-                        )
-                        .await
+                        match tokio::time::timeout_at(first_data_deadline, openai_stream.next())
+                            .await
                         {
                             Ok(Some(Ok(bytes))) => {
                                 if bytes.is_empty() {
@@ -4560,7 +4555,7 @@ pub async fn handle_completions(
                                 }
                                 if stream_chunk_has_error_event(&bytes) {
                                     last_error = "Error event in internal stream".to_string();
-                                    retry_this_account = true;
+                                    peek_failure = Some(StatusCode::BAD_GATEWAY);
                                     break;
                                 }
                                 ttft_ms = upstream_req_start.elapsed().as_micros() as f64 / 1000.0;
@@ -4569,23 +4564,23 @@ pub async fn handle_completions(
                             }
                             Ok(Some(Err(e))) => {
                                 last_error = format!("Internal stream error: {}", e);
-                                retry_this_account = true;
+                                peek_failure = Some(StatusCode::BAD_GATEWAY);
                                 break;
                             }
                             Ok(None) => {
                                 last_error = "Empty internal stream".to_string();
-                                retry_this_account = true;
+                                peek_failure = Some(StatusCode::BAD_GATEWAY);
                                 break;
                             }
                             Err(_) => {
                                 last_error = "Timeout peek internal".to_string();
-                                retry_this_account = true;
+                                peek_failure = Some(StatusCode::GATEWAY_TIMEOUT);
                                 break;
                             }
                         }
                     }
-                    if retry_this_account {
-                        failure_statuses.record(StatusCode::BAD_GATEWAY);
+                    if let Some(status) = peek_failure {
+                        failure_statuses.record(status);
                         continue;
                     }
 

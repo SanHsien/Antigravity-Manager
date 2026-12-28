@@ -1471,16 +1471,10 @@ pub async fn handle_messages(
                 let mut retry_this_account = false;
 
                 // Loop to skip heartbeats during peek
+                let first_data_deadline =
+                    tokio::time::Instant::now() + super::common::first_byte_timeout();
                 loop {
-                    match tokio::time::timeout(
-                        // [FIX #Bug1] Reduced from 300s to 30s.
-                        // Gemini sends first chunk within 5s normally; 30s allows for retries
-                        // without causing the 5-minute hang users observed.
-                        std::time::Duration::from_secs(30),
-                        claude_stream.next(),
-                    )
-                    .await
-                    {
+                    match tokio::time::timeout_at(first_data_deadline, claude_stream.next()).await {
                         Ok(Some(Ok(bytes))) => {
                             if bytes.is_empty() {
                                 continue;
@@ -1521,7 +1515,7 @@ pub async fn handle_messages(
                         }
                         Err(_) => {
                             tracing::warn!(
-                                "[{}] Timeout waiting for first data (30s), retrying...",
+                                "[{}] Timeout waiting for first data, retrying...",
                                 trace_id
                             );
                             last_error = "Timeout waiting for first data".to_string();

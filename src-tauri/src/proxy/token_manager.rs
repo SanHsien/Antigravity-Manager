@@ -1600,7 +1600,7 @@ impl TokenManager {
         }
     }
 
-    pub(crate) async fn get_token_filtered(
+    async fn get_token_filtered(
         &self,
         quota_group: &str,
         force_rotate: bool,

@@ -883,7 +883,7 @@ impl InboundThinkingPipeline {
         }
 
         fn is_plain_commentary(content: &Value) -> bool {
-            if !is_model(content) {
+            if !is_model(content) || !content.as_object().is_some_and(|fields| fields.len() == 2) {
                 return false;
             }
             let Some(parts) = content.get("parts").and_then(Value::as_array) else {
@@ -891,17 +891,9 @@ impl InboundThinkingPipeline {
             };
             !parts.is_empty()
                 && parts.iter().all(|part| {
-                    part.get("text").is_some_and(Value::is_string)
-                        && !crate::proxy::thinking_store::is_thought_part(part)
-                        && [
-                            "functionCall",
-                            "functionResponse",
-                            "inlineData",
-                            "inline_data",
-                            "fileData",
-                        ]
-                        .iter()
-                        .all(|key| part.get(*key).is_none())
+                    // Treat unknown metadata as significant. Only a bare text part can move.
+                    part.as_object().is_some_and(|fields| fields.len() == 1)
+                        && part.get("text").is_some_and(Value::is_string)
                 })
         }
 
@@ -920,6 +912,10 @@ impl InboundThinkingPipeline {
             let commentary_count = end - index - 1;
             if commentary_count == 0
                 || end >= contents.len()
+                || !matches!(
+                    contents[end].get("role").and_then(Value::as_str),
+                    Some("user") | Some("function") | Some("tool")
+                )
                 || !has_part(&contents[end], "functionResponse")
             {
                 index = end.max(index + 1);
@@ -1068,6 +1064,19 @@ mod tests {
         );
         assert_eq!(contents, original);
 
+        for part in [
+            json!({"text":"signed", "thoughtSignature":"synthetic"}),
+            json!({"text":"media", "file_data":{"mime_type":"image/png"}}),
+        ] {
+            let mut annotated = original.clone();
+            annotated[1]["parts"][0] = part;
+            let before = annotated.clone();
+            assert_eq!(
+                InboundThinkingPipeline::fold_commentary_between_call_and_response(&mut annotated),
+                0
+            );
+            assert_eq!(annotated, before);
+        }
         let media_original = vec![
             json!({"role": "model", "parts": [{"functionCall": {"name": "run_check", "args": {}}}]}),
             json!({"role": "model", "parts": [{"inlineData": {"mimeType": "image/png", "data": "synthetic"}}]}),
