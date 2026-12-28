@@ -1,5 +1,5 @@
 # Antigravity Tools 🚀
-> Professional Account Management & Protocol Proxy System for AI Services (v5.0.8)
+> Professional Account Management & Protocol Proxy System for AI Services (v5.0.9)
 
 <div align="center">
   <img src="public/icon.png" width="100" height="100" alt="Antigravity Tools Logo">
@@ -11,7 +11,7 @@
       <img src="https://img.shields.io/github/v/release/SanHsien/Antigravity-Manager?color=blue&style=flat-square" alt="GitHub release">
     </a>
     <a href="https://github.com/SanHsien/Antigravity-Manager">
-      <img src="https://img.shields.io/badge/Version-5.0.8-blue?style=flat-square" alt="Version">
+      <img src="https://img.shields.io/badge/Version-5.0.9-blue?style=flat-square" alt="Version">
     </a>
     <img src="https://img.shields.io/badge/Tauri-v2-orange?style=flat-square" alt="Tauri">
     <img src="https://img.shields.io/badge/Backend-Rust-red?style=flat-square" alt="Rust">
@@ -302,6 +302,18 @@ In clients that support OpenAI protocol (e.g., Cherry Studio), you can configure
 </details>
 
 ## 📝 Changelog
+
+### v5.0.9
+
+- The add-account callback only accepts a sign-in this app just started, once. Before, any web page could add someone else's account (REVIEW section 44).
+- Forwarded headers are trusted only from a reverse proxy or tunnel on this machine, so LAN clients can no longer dodge the allow and block lists. A reverse proxy on another machine now shows up as that machine's IP.
+- Only direct requests from this machine may use a local path as an image, audio or video source. Remote requests are refused.
+
+### v5.0.2–v5.0.8
+
+- The current account, mini window and tray follow the account Antigravity is really signed in to, and the tray refreshes with the quotas.
+- Fixes stale Gemini quotas on PRO accounts, Claude quotas wrongly listed for free accounts, and a weekly quota of about 1% that should read 0%.
+- Shown models follow the pinned-model setting; six upstream v5.0.8 fixes adopted. See [CHANGELOG](CHANGELOG_EN.md).
 
 ### v5.0.1
 

@@ -3,6 +3,10 @@
 > Complete version history for Antigravity Tools. Return to project home at [README_EN.md](README_EN.md).
 
 *   **Version History**:
+    *   **v5.0.9 (2026-12-28)**:
+        -   **[Sign-in safety]** The add-account callback only accepts a sign-in this app just started, once. Before, any web page could add someone else's account (REVIEW section 44).
+        -   **[Client IP]** Forwarded headers are trusted only from a reverse proxy or tunnel on this machine, so LAN clients can no longer dodge the allow and block lists. A reverse proxy on another machine now shows up as that machine's IP.
+        -   **[Local files]** Only direct requests from this machine may use a local path as an image, audio or video source. Remote requests are refused.
     *   **v5.0.8 (2026-12-26)**:
         -   **[Weekly quota]** A weekly quota with only about 1% left now shows 0%. Google already rejects requests at that point (429) while its quota summary still reports about 1.2% (REVIEW section 43).
     *   **v5.0.7 (2026-12-26)**:

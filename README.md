@@ -1,5 +1,5 @@
 # Antigravity Tools 🚀
-> 專業級 AI 帳號管理與協議代理系統 (v5.0.8)
+> 專業級 AI 帳號管理與協議代理系統 (v5.0.9)
 
 <div align="center">
   <img src="public/icon.png" width="100" height="100" alt="Antigravity Tools Logo">
@@ -11,7 +11,7 @@
       <img src="https://img.shields.io/github/v/release/SanHsien/Antigravity-Manager?color=blue&style=flat-square" alt="GitHub release">
     </a>
     <a href="https://github.com/SanHsien/Antigravity-Manager">
-      <img src="https://img.shields.io/badge/Version-5.0.8-blue?style=flat-square" alt="Version">
+      <img src="https://img.shields.io/badge/Version-5.0.9-blue?style=flat-square" alt="Version">
     </a>
     <img src="https://img.shields.io/badge/Frontend-React-61DAFB?style=flat-square" alt="React">
     <img src="https://img.shields.io/badge/License-CC--BY--NC--SA--4.0-lightgrey?style=flat-square" alt="License">
@@ -300,6 +300,18 @@ response = client.chat.completions.create(
 </details>
 
 ## 📝 更新日誌
+
+### v5.0.9
+
+- 加入帳號的回呼頁只接受本程式剛發起的登入，且只能用一次；之前任何網頁都可能把別人的帳號加進來（REVIEW 第 44 節）。
+- 只有本機的反向代理或通道送來的轉送標頭才採信；區網用戶端不能再自填標頭躲過黑白名單。反向代理架在另一台電腦時，紀錄看到的會是那台的 IP。
+- 只有直接來自本機的請求可以用本機路徑當圖片、音訊、影片來源；遠端請求一律拒絕。
+
+### v5.0.2–v5.0.8
+
+- 目前帳號、迷你視窗與系統匣以 Antigravity 實際登入的帳號為準，額度更新後選單一起更新。
+- 修正 PRO 帳號的 Gemini 額度停在舊數字、免費帳號誤列 Claude 額度，以及每週額度只剩約 1% 時應顯示 0%。
+- 顯示的模型改照「釘選模型」設定，並採用上游 v5.0.8 的六項修正。詳見 [CHANGELOG](CHANGELOG.md)。
 
 ### v5.0.1
 
