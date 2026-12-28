@@ -1981,3 +1981,18 @@ axum 抽取出的那一份 `Value`（上例 175.6 MB）不在這次修改範圍�
 - 固定時間比對金鑰（#4065）：要能從網路時間差猜出金鑰，本機與區網用途不成立，不採用。
 - 移除 `http_api`（#4086）：本 fork 用它做本機帳號切換，預設關閉。檔案權限部分只對 Unix 有效。
 - 命令列設定寫入與引號處理（#4091）：主要是 WSL 與 Unix shell；要改寫使用者的設定檔，等實際遇到寫壞再採用。
+
+### 45. 2026-12-28 ROADMAP 近期第 5 列的離線子項收尾（`fdd14c60bc43dab5cabd098f2e48e6e37ef1becb`）
+
+本輪只接手基底 `a7a9b66d7`（v5.0.9）上的四檔既有 Rust 修改：
+
+| 檔案 | 離線回歸與判定 |
+|---|---|
+| `src-tauri/src/modules/quota.rs` | 合成 Claude/GPT `quotaInfo.remainingFraction = null` 不產生已授權配額；有值時保留；Gemini 不受此門禁誤傷。 |
+| `src-tauri/src/proxy/handlers/common.rs` | 固定首字預算常數、失敗帳號集合不清空、`FailureStatusTracker` 的空／非空狀態有合成斷言。 |
+| `src-tauri/src/proxy/pipeline/inbound.rs` | 合成純文字 commentary 會折回 `functionCall`；thought、媒體、assistant 多段文字與順序邊界都有回歸。 |
+| `src-tauri/src/proxy/token_manager.rs` | 熔斷關閉仍接受合成物理配額耗盡訊號；合成兩帳號重試會排除已嘗試帳號，不呼叫 provider。 |
+
+驗證：`cargo fmt -- --check` exit 0；`cargo metadata --locked --offline --no-deps --format-version 1` exit 0；`git diff --check` exit 0。CI `Check Rust Code` 的 `Test whole lib`（`.github/workflows/ci.yml:159-163`）會以 `cargo test --locked --lib -- --test-threads=1` 執行上述單元測試。
+
+未宣稱完成：本機沒有 `cmake`，依本輪 Windows／低記憶體限制未執行 crate 編譯、Clippy、全庫測試或服務驗證；Windows CI 仍待主控驗收。首字預算的實際 handler 接線、刷新間隔、403 狀態保持及其餘重型驗收仍保留在 `ROADMAP.md` 第 5 列。
