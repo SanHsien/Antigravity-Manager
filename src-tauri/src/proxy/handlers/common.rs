@@ -12,6 +12,19 @@ use tracing::{debug, info};
 
 // ===== 统一重试与退避策略 =====
 
+/// 首字预算只覆盖「收到第一个有效上游 chunk」的等待，不延伸到后续流的 idle timeout。
+/// 统一为 45 秒，避免不同协议各自维护 30/60/300 秒而产生不可预测的轮换行为。
+pub const FIRST_BYTE_TIMEOUT_SECS: u64 = 45;
+
+pub fn first_byte_timeout() -> Duration {
+    Duration::from_secs(FIRST_BYTE_TIMEOUT_SECS)
+}
+
+/// 只记录本次请求中因上游失败而需要轮换的账号；绝不清空，避免同一请求回到已失败账号。
+pub fn record_failed_account(attempted_accounts: &mut HashSet<String>, account_id: &str) {
+    attempted_accounts.insert(account_id.to_string());
+}
+
 /// 重试策略枚举
 #[derive(Debug, Clone)]
 pub enum RetryStrategy {
@@ -167,6 +180,10 @@ impl FailureStatusTracker {
                 StatusCode::BAD_GATEWAY
             }
         })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.saw_failure
     }
 }
 
@@ -428,6 +445,30 @@ mod tests {
         let mut all_503 = FailureStatusTracker::default();
         all_503.record(StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(all_503.final_status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn first_byte_timeout_is_bounded_and_reported_as_gateway_timeout() {
+        assert_eq!(FIRST_BYTE_TIMEOUT_SECS, 45);
+        assert_eq!(first_byte_timeout(), Duration::from_secs(45));
+
+        let mut failures = FailureStatusTracker::default();
+        assert!(failures.is_empty());
+        failures.record(StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(failures.final_status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(!failures.is_empty());
+    }
+
+    #[test]
+    fn failed_account_remains_excluded_for_the_whole_request() {
+        let mut attempted = HashSet::new();
+        record_failed_account(&mut attempted, "account-a");
+        record_failed_account(&mut attempted, "account-b");
+        record_failed_account(&mut attempted, "account-a");
+
+        assert_eq!(attempted.len(), 2);
+        assert!(attempted.contains("account-a"));
+        assert!(attempted.contains("account-b"));
     }
 }
 

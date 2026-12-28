@@ -55,6 +55,15 @@ fn classify_rate_limit_reason(error_body: &str) -> crate::proxy::rate_limit::Rat
     }
 }
 
+fn should_record_physical_quota_when_circuit_disabled(
+    reason: crate::proxy::rate_limit::RateLimitReason,
+) -> bool {
+    matches!(
+        reason,
+        crate::proxy::rate_limit::RateLimitReason::QuotaExhausted
+    )
+}
+
 const IMAGE_ACCOUNT_RESELECT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
 async fn wait_for_image_account_change(
@@ -1591,7 +1600,7 @@ impl TokenManager {
         }
     }
 
-    async fn get_token_filtered(
+    pub(crate) async fn get_token_filtered(
         &self,
         quota_group: &str,
         force_rotate: bool,
@@ -3324,8 +3333,9 @@ impl TokenManager {
         let normalized_model =
             model.and_then(crate::proxy::common::model_mapping::normalize_to_standard_id);
         let model_to_track = normalized_model.as_deref().or(model);
+        let reason = classify_rate_limit_reason(error_body);
         let config = self.circuit_breaker_config.read().await.clone();
-        if !config.enabled {
+        if !config.enabled && !should_record_physical_quota_when_circuit_disabled(reason) {
             return false;
         }
 
@@ -3337,7 +3347,6 @@ impl TokenManager {
             retry_after_header,
             error_body,
         );
-        let reason = classify_rate_limit_reason(error_body);
         let recorded = self.record_rate_limit_atomic(
             &account_id,
             status,
@@ -3442,8 +3451,9 @@ impl TokenManager {
         let normalized_model =
             model.and_then(crate::proxy::common::model_mapping::normalize_to_standard_id);
         let model_to_track = normalized_model.as_deref().or(model);
+        let reason = classify_rate_limit_reason(error_body);
         let config = self.circuit_breaker_config.read().await.clone();
-        if !config.enabled {
+        if !config.enabled && !should_record_physical_quota_when_circuit_disabled(reason) {
             return;
         }
 
@@ -3463,7 +3473,6 @@ impl TokenManager {
             return;
         }
 
-        let reason = classify_rate_limit_reason(error_body);
         if reason != crate::proxy::rate_limit::RateLimitReason::QuotaExhausted {
             self.record_rate_limit_atomic(
                 &account_id,
@@ -4250,6 +4259,92 @@ mod tests {
             classify_rate_limit_reason("Rate limit exceeded. Resets in 10s."),
             RateLimitReason::RateLimitExceeded
         );
+    }
+
+    #[test]
+    fn circuit_breaker_off_keeps_physical_quota_signal_but_not_transient_rate_limit() {
+        use crate::proxy::rate_limit::RateLimitReason;
+
+        assert!(should_record_physical_quota_when_circuit_disabled(
+            RateLimitReason::QuotaExhausted
+        ));
+        assert!(!should_record_physical_quota_when_circuit_disabled(
+            RateLimitReason::RateLimitExceeded
+        ));
+        assert!(!should_record_physical_quota_when_circuit_disabled(
+            RateLimitReason::ModelCapacityExhausted
+        ));
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_off_records_synthetic_physical_quota_signal() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let manager = TokenManager::new(temp_dir.path().to_path_buf());
+        manager.circuit_breaker_config.write().await.enabled = false;
+
+        let model = "claude-opus-5-5-high";
+        let accepted = manager
+            .mark_rate_limited_fast(
+                "quota@test.invalid",
+                429,
+                None,
+                "Individual quota reached",
+                Some(model),
+            )
+            .await;
+
+        assert!(accepted);
+        assert!(manager
+            .rate_limit_tracker
+            .is_rate_limited("quota@test.invalid", Some(model)));
+    }
+
+    #[tokio::test]
+    async fn get_token_filtered_excludes_attempted_accounts_in_synthetic_retry() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let accounts_dir = temp_dir.path().join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+
+        let model = "claude-opus-5-5-high";
+        let normalized_model = crate::proxy::common::model_mapping::normalize_to_standard_id(model)
+            .unwrap_or_else(|| model.to_string());
+        let manager = TokenManager::new(temp_dir.path().to_path_buf());
+
+        for (account_id, email, quota) in [
+            ("acc1", "acc1@test.invalid", 80),
+            ("acc2", "acc2@test.invalid", 40),
+        ] {
+            let account_path = accounts_dir.join(format!("{account_id}.json"));
+            std::fs::write(&account_path, r#"{"disabled": false}"#).unwrap();
+
+            let mut token = create_test_token(email, Some("PRO"), 1.0, None, Some(quota));
+            token.account_id = account_id.to_string();
+            token.account_path = account_path;
+            token.project_id = Some("synthetic-project".to_string());
+            token.model_quotas.insert(model.to_string(), quota);
+            token.model_quotas.insert(normalized_model.clone(), quota);
+            manager.tokens.insert(account_id.to_string(), token);
+        }
+
+        let mut attempted = HashSet::new();
+        let (_, _, _, first_id, _) = manager
+            .get_token_filtered("claude", false, None, model, &attempted)
+            .await
+            .unwrap();
+        assert_eq!(first_id, "acc1");
+
+        attempted.insert(first_id);
+        let (_, _, _, second_id, _) = manager
+            .get_token_filtered("claude", true, None, model, &attempted)
+            .await
+            .unwrap();
+        assert_eq!(second_id, "acc2");
+
+        attempted.insert(second_id);
+        assert!(manager
+            .get_token_filtered("claude", true, None, model, &attempted)
+            .await
+            .is_err());
     }
 
     fn weekly_quota_account(now: i64) -> serde_json::Value {

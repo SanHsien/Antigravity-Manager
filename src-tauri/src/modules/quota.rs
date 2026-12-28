@@ -99,6 +99,20 @@ struct Tier {
     slug: Option<String>,
 }
 
+fn is_third_party_model(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    name.starts_with("claude") || name.starts_with("gpt")
+}
+
+/// 3P 模型只有在上游给出 remainingFraction 时才算账号已授权。
+/// 无 quotaInfo 的 Gemini/Argon 仍由分组配额补齐；这里仅收紧 Claude/GPT 的假 0% 条目。
+fn third_party_model_has_authorized_quota(
+    name: &str,
+    quota_info: &crate::models::official_model::OfficialQuotaInfo,
+) -> bool {
+    !is_third_party_model(name) || quota_info.remaining_fraction.is_some()
+}
+
 /// Get shared HTTP Client (15s timeout) for pure info fetching (No JA3)
 async fn create_standard_client(account_id: Option<&str>) -> rquest::Client {
     if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
@@ -402,6 +416,13 @@ pub async fn fetch_quota_with_cache(
 
                 for (name, info) in quota_response.models {
                     if let Some(quota_info) = info.quota_info {
+                        if !third_party_model_has_authorized_quota(&name, &quota_info) {
+                            tracing::debug!(
+                                "Skipping unauthorized third-party model quota entry: {}",
+                                name
+                            );
+                            continue;
+                        }
                         let percentage = quota_info
                             .remaining_fraction
                             .map(|f| (f * 100.0) as i32)
@@ -1114,6 +1135,54 @@ mod endpoint_order_tests {
         assert_eq!(kept(&["gemini-3-flash"]), 1);
         assert_eq!(kept(&["gemini-3-flash", "claude-opus-5-5-medium"]), 2);
         assert_eq!(kept(&[]), 2);
+    }
+
+    #[test]
+    fn unauthorized_third_party_quota_stays_empty() {
+        let unauthorized = crate::models::official_model::OfficialQuotaInfo {
+            remaining_fraction: None,
+            reset_time: None,
+        };
+        let authorized = crate::models::official_model::OfficialQuotaInfo {
+            remaining_fraction: Some(0.25),
+            reset_time: None,
+        };
+        assert!(!third_party_model_has_authorized_quota(
+            "claude-sonnet-4-6",
+            &unauthorized
+        ));
+        assert!(third_party_model_has_authorized_quota(
+            "claude-sonnet-4-6",
+            &authorized
+        ));
+        assert!(!third_party_model_has_authorized_quota(
+            "gpt-5",
+            &unauthorized
+        ));
+        assert!(third_party_model_has_authorized_quota("gpt-5", &authorized));
+        assert!(third_party_model_has_authorized_quota(
+            "gemini-3-flash",
+            &unauthorized
+        ));
+
+        let mut quota = QuotaData::new();
+        quota.add_model(
+            serde_json::from_value(serde_json::json!({
+                "name": "gemini-3-flash",
+                "percentage": 50,
+                "reset_time": ""
+            }))
+            .unwrap(),
+        );
+        let mut groups = crate::modules::local_quota::parse_groups(
+            &serde_json::json!({"groups": [
+                {"displayName": "Gemini Models", "buckets": []},
+                {"displayName": "Claude and GPT models", "buckets": []}
+            ]}),
+            0,
+        );
+        drop_unusable_third_party(&mut groups, &quota.models);
+        assert_eq!(groups.len(), 1);
     }
 
     #[test]

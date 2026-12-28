@@ -114,6 +114,10 @@ impl InboundThinkingPipeline {
         }
         *contents = normalized_contents;
 
+        // 工具回执前的纯过程说明不应形成独立 model 轮次：这会让 Claude 把它当作
+        // assistant prefill，也会让 Gemini 的历史前缀在工具轮之间发生不必要的变化。
+        Self::fold_commentary_between_call_and_response(contents);
+
         // 预先计算每一轮的前置因果锚点 (causal anchor)，以便无 ID 的 Gemini 原生工具调用也能无损合成确定性 ID
         let anchors: Vec<String> = (0..contents.len())
             .map(|i| {
@@ -861,6 +865,93 @@ impl InboundThinkingPipeline {
         *inner_request = reordered;
     }
 
+    /// 将夹在 functionCall 与 functionResponse 之间的纯文本 model 轮折回调用轮。
+    /// 检测范围刻意收窄：含思考、媒体、另一个调用或回执的轮次不移动。
+    pub fn fold_commentary_between_call_and_response(contents: &mut Vec<Value>) -> usize {
+        fn is_model(content: &Value) -> bool {
+            matches!(
+                content.get("role").and_then(|role| role.as_str()),
+                Some("model") | Some("assistant")
+            )
+        }
+
+        fn has_part(content: &Value, key: &str) -> bool {
+            content
+                .get("parts")
+                .and_then(Value::as_array)
+                .is_some_and(|parts| parts.iter().any(|part| part.get(key).is_some()))
+        }
+
+        fn is_plain_commentary(content: &Value) -> bool {
+            if !is_model(content) {
+                return false;
+            }
+            let Some(parts) = content.get("parts").and_then(Value::as_array) else {
+                return false;
+            };
+            !parts.is_empty()
+                && parts.iter().all(|part| {
+                    part.get("text").is_some_and(Value::is_string)
+                        && !crate::proxy::thinking_store::is_thought_part(part)
+                        && [
+                            "functionCall",
+                            "functionResponse",
+                            "inlineData",
+                            "inline_data",
+                            "fileData",
+                        ]
+                        .iter()
+                        .all(|key| part.get(*key).is_none())
+                })
+        }
+
+        let mut folded = 0usize;
+        let mut index = 0usize;
+        while index < contents.len() {
+            if !(is_model(&contents[index]) && has_part(&contents[index], "functionCall")) {
+                index += 1;
+                continue;
+            }
+
+            let mut end = index + 1;
+            while end < contents.len() && is_plain_commentary(&contents[end]) {
+                end += 1;
+            }
+            let commentary_count = end - index - 1;
+            if commentary_count == 0
+                || end >= contents.len()
+                || !has_part(&contents[end], "functionResponse")
+            {
+                index = end.max(index + 1);
+                continue;
+            }
+
+            let moved: Vec<Value> = contents
+                .drain(index + 1..end)
+                .flat_map(
+                    |mut content| match content.get_mut("parts").map(Value::take) {
+                        Some(Value::Array(parts)) => parts,
+                        _ => Vec::new(),
+                    },
+                )
+                .collect();
+            if let Some(parts) = contents[index]
+                .get_mut("parts")
+                .and_then(Value::as_array_mut)
+            {
+                let insert_at = parts
+                    .iter()
+                    .position(|part| part.get("functionCall").is_some())
+                    .unwrap_or(parts.len());
+                parts.splice(insert_at..insert_at, moved);
+            }
+            folded += commentary_count;
+            index += 1;
+        }
+
+        folded
+    }
+
     /// 剥离遗留思考块的前缀标记 (**Thinking**)
     fn strip_thinking_prefix(text: &str) -> String {
         let trimmed = text.trim_start();
@@ -942,6 +1033,72 @@ mod tests {
         assert_eq!(parts[0]["text"], "第一阶段：检查概览。");
         assert_eq!(parts[1]["text"], "第二阶段：深入诊断。");
         assert!(parts[2].get("functionCall").is_some());
+    }
+
+    #[test]
+    fn test_folds_commentary_between_function_call_and_response() {
+        let mut contents = vec![
+            json!({"role": "model", "parts": [{"functionCall": {"name": "run_check", "args": {}}}]}),
+            json!({"role": "model", "parts": [{"text": "正在建立工作分支。"}]}),
+            json!({"role": "user", "parts": [{"functionResponse": {"name": "run_check", "response": {"result": "ok"}}}]}),
+        ];
+
+        assert_eq!(
+            InboundThinkingPipeline::fold_commentary_between_call_and_response(&mut contents),
+            1
+        );
+        assert_eq!(contents.len(), 2);
+        let call_parts = contents[0]["parts"].as_array().unwrap();
+        assert_eq!(call_parts[0]["text"], "正在建立工作分支。");
+        assert!(call_parts[1].get("functionCall").is_some());
+        assert!(contents[1]["parts"][0].get("functionResponse").is_some());
+    }
+
+    #[test]
+    fn test_does_not_fold_thinking_or_media_commentary() {
+        let original = vec![
+            json!({"role": "model", "parts": [{"functionCall": {"name": "run_check", "args": {}}}]}),
+            json!({"role": "model", "parts": [{"text": "thinking", "thought": true}]}),
+            json!({"role": "user", "parts": [{"functionResponse": {"name": "run_check", "response": {"result": "ok"}}}]}),
+        ];
+        let mut contents = original.clone();
+        assert_eq!(
+            InboundThinkingPipeline::fold_commentary_between_call_and_response(&mut contents),
+            0
+        );
+        assert_eq!(contents, original);
+
+        let media_original = vec![
+            json!({"role": "model", "parts": [{"functionCall": {"name": "run_check", "args": {}}}]}),
+            json!({"role": "model", "parts": [{"inlineData": {"mimeType": "image/png", "data": "synthetic"}}]}),
+            json!({"role": "user", "parts": [{"functionResponse": {"name": "run_check", "response": {"result": "ok"}}}]}),
+        ];
+        let mut media_contents = media_original.clone();
+        assert_eq!(
+            InboundThinkingPipeline::fold_commentary_between_call_and_response(&mut media_contents),
+            0
+        );
+        assert_eq!(media_contents, media_original);
+    }
+
+    #[test]
+    fn test_folds_multiple_assistant_commentary_turns_in_order() {
+        let mut contents = vec![
+            json!({"role": "assistant", "parts": [{"functionCall": {"name": "run_check", "args": {}}}]}),
+            json!({"role": "assistant", "parts": [{"text": "先檢查設定。"}]}),
+            json!({"role": "assistant", "parts": [{"text": "再回報結果。"}]}),
+            json!({"role": "user", "parts": [{"functionResponse": {"name": "run_check", "response": {"result": "ok"}}}]}),
+        ];
+
+        assert_eq!(
+            InboundThinkingPipeline::fold_commentary_between_call_and_response(&mut contents),
+            2
+        );
+        assert_eq!(contents.len(), 2);
+        assert_eq!(contents[0]["parts"][0]["text"], "先檢查設定。");
+        assert_eq!(contents[0]["parts"][1]["text"], "再回報結果。");
+        assert!(contents[0]["parts"][2].get("functionCall").is_some());
+        assert!(contents[1]["parts"][0].get("functionResponse").is_some());
     }
 
     #[test]
