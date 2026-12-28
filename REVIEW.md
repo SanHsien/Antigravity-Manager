@@ -1982,17 +1982,21 @@ axum 抽取出的那一份 `Value`（上例 175.6 MB）不在這次修改範圍�
 - 移除 `http_api`（#4086）：本 fork 用它做本機帳號切換，預設關閉。檔案權限部分只對 Unix 有效。
 - 命令列設定寫入與引號處理（#4091）：主要是 WSL 與 Unix shell；要改寫使用者的設定檔，等實際遇到寫壞再採用。
 
-### 45. 2026-12-28 ROADMAP 近期第 5 列的離線子項收尾（`fdd14c60bc43dab5cabd098f2e48e6e37ef1becb`）
+### 45. 2026-12-28 配額、首包與 v5.0.3 後暫緩項目覆核
 
-本輪只接手基底 `a7a9b66d7`（v5.0.9）上的四檔既有 Rust 修改：
+基底 `a7a9b66d7`。感謝 [lbjlaq/Antigravity-Manager](https://github.com/lbjlaq/Antigravity-Manager) 與各 PR 作者。依 [CC BY-NC-SA 4.0](LICENSE) 保留原授權，沿用 §29–35 的來源連結。以下把適用邏輯改寫到本 fork 的現有管線，未整批移植帳號調度或另建一套串流生命週期。提交 `fdd14c60`、`ffeb4a22b2`。不變動發行版審查水位。
 
-| 檔案 | 離線回歸與判定 |
-|---|---|
-| `src-tauri/src/modules/quota.rs` | 合成 Claude/GPT `quotaInfo.remainingFraction = null` 不產生已授權配額；有值時保留；Gemini 不受此門禁誤傷。 |
-| `src-tauri/src/proxy/handlers/common.rs` | 固定首字預算常數、失敗帳號集合不清空、`FailureStatusTracker` 的空／非空狀態有合成斷言。 |
-| `src-tauri/src/proxy/pipeline/inbound.rs` | 合成純文字 commentary 會折回 `functionCall`；thought、媒體、assistant 多段文字與順序邊界都有回歸。 |
-| `src-tauri/src/proxy/token_manager.rs` | 熔斷關閉仍接受合成物理配額耗盡訊號；合成兩帳號重試會排除已嘗試帳號，不呼叫 provider。 |
+| 來源 | Windows 決定與重查條件 |
+| --- | --- |
+| #3812、#3814 | Claude／GPT 缺少 `remainingFraction` 時略過該筆，保留明確的 0 和 Gemini 的既有規則。維持預設 15 分鐘刷新，待有過期比例與額外流量的量測再調整。 |
+| #3817、#3821、#3775、`7227d249` | Claude、OpenAI 三處與 Gemini 的首包等待共用 45 秒上限。迴圈沿用同一截止時間，心跳不能重置。逾時記為 504，其他串流失敗保留 502 路徑。不改 HTTP 建連及後續閒置時間，也不引入整套重放與監測。 |
+| #3845、#3838、#3840、#3852、#3879 | 關閉熔斷時仍記錄明確的 `QuotaExhausted`，暫時限流不套用。合成案例只驗證現有過濾器排除已試帳號。帳號排序、跨模型重置與自動輪換沿用現況，待有同一請求誤選帳號的匿名案例再改。 |
+| #3866、#3867 | 只折入工具呼叫與回執間的純文字 model／assistant 輪，保留順序。思考、媒體、其他呼叫及附加欄位均不移動。 |
+| #3863、#3869、#3875 | 沿用現有驗證鎖。配額查詢成功或未知探測不解除已確認的封鎖，健康探測仍須具權威性。離線回歸涵蓋並行寫入及手動停用。 |
+| #3865、#3873、#3853、#3872、#3871 | 不另做封鎖分類與啟動全量刷新。通知層已有 `z-[100]`，帳號工具列為 `z-10`。若實機仍有遮擋，先確認父層堆疊再改樣式。 |
+| #3805、#3868、#3820 | 現有 OAuth 回呼比對 state，保留失配即拒絕的做法。不新增失敗時自動切換憑證，也不擅改開機時的視窗偏好。 |
+| #3830、#3864、#3787、#3860 | 保留既有影像對應和模型門禁。未證明多圖計費與日誌遮罩等價，待有不含個資的多圖計數及遮罩案例再移植。不全面開放 256K。 |
+| #3823、#3761、#3800 | 跳過需付費的雲端或新供應商整合，不模擬額外客戶端識別。 |
+| #3765、#3773、#3774、#3767、`aeb64597` | 尚無 Windows 快取瓶頸、上傳或生圖逾時樣本。保留 SQLite 快取、請求層時限與空圖處理，依實測再決定是否引入上游特例。 |
 
-驗證：`cargo fmt -- --check` exit 0；`cargo metadata --locked --offline --no-deps --format-version 1` exit 0；`git diff --check` exit 0。CI `Check Rust Code` 的 `Test whole lib`（`.github/workflows/ci.yml:159-163`）會以 `cargo test --locked --lib -- --test-threads=1` 執行上述單元測試。
-
-未宣稱完成：本機沒有 `cmake`，依本輪 Windows／低記憶體限制未執行 crate 編譯、Clippy、全庫測試或服務驗證；Windows CI 仍待主控驗收。首字預算的實際 handler 接線、刷新間隔、403 狀態保持及其餘重型驗收仍保留在 `ROADMAP.md` 第 5 列。
+Windows 離線驗證使用 Visual Studio 隨附 CMake、NASM 和暫存 libclang。`cargo clippy --offline --locked --all-targets --all-features` 通過，仍有既有警告。`cargo test --offline --locked --lib` 分批執行配額、首包、折疊與熔斷 8 項和帳號狀態 8 項，均通過。移除未使用的方法後再編譯並跑首包測試通過。`tools/dev_check.ps1` 通過，含前端建置與 7 項視窗復原回歸。完整 lib 由 Windows CI 執行。未使用真實帳號、付費服務或實機切號。
