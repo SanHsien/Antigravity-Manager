@@ -1,15 +1,14 @@
 """Offline production-bundle smoke test for the Windows web frontend.
 
 The test never starts a server.  Playwright intercepts every request, serves the
-already-built dist files from TEMP, and supplies only synthetic API responses.
+already-built dist files, and supplies only synthetic API responses.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import mimetypes
-import os
+import tempfile
 import sys
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -18,7 +17,8 @@ from playwright.sync_api import Page, Route, sync_playwright
 
 
 BASE_URL = "http://127.0.0.1:19876"
-TARGET_VERSION = "4.8.1"
+ROOT = Path(__file__).resolve().parents[1]
+TARGET_VERSION = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
 
 
 def fixture_config() -> dict:
@@ -158,8 +158,34 @@ def run(dist_root: Path, evidence_path: Path) -> int:
         method = request.method
         api_paths.append(f"{method} {path}")
 
+        if method == "POST" and path in (
+            "/api/proxy/monitor/toggle",
+            "/api/proxy/monitor/health-logs/toggle",
+        ):
+            json_response(route, None)
+            return True
+        if method != "GET" and (method, path) != ("POST", "/api/config"):
+            blocked_api_paths.append(f"{method} {path}")
+            route.abort()
+            return False
         if path == "/api/accounts":
-            json_response(route, [])
+            json_response(route, [{
+                "id": "fixture-01",
+                "email": "fixture@example.invalid",
+                "name": "Synthetic",
+                "created_at": 1700000000,
+                "last_used": 1700000001,
+                "quota": {
+                    "last_updated": 1700000000,
+                    "is_forbidden": False,
+                    "models": [{
+                        "name": "gemini-2.5-pro",
+                        "percentage": 80,
+                        "reset_time": "2030-03-01T00:00:00Z",
+                        "thinking_budget": 4096,
+                    }],
+                },
+            }])
         elif path == "/api/accounts/active-clients":
             json_response(
                 route,
@@ -180,6 +206,7 @@ def run(dist_root: Path, evidence_path: Path) -> int:
             body = json.loads(request.post_data or "{}")
             saved = body.get("config", body)
             if isinstance(saved, dict):
+                config.update(saved)
                 saved_configs.append(
                     {"language": saved.get("language"), "theme": saved.get("theme")}
                 )
@@ -205,6 +232,20 @@ def run(dist_root: Path, evidence_path: Path) -> int:
             json_response(route, [])
         elif path == "/api/proxy/thinking-store/count":
             json_response(route, 0)
+        elif path == "/api/proxy/opencode/families" and method == "GET":
+            json_response(route, [])
+        elif path == "/api/proxy/preferred-account" and method == "GET":
+            json_response(route, None)
+        elif path == "/api/proxy/status" and method == "GET":
+            json_response(route, {"running": False, "port": 8045, "active_accounts": 0})
+        elif path == "/api/proxy/cloudflared/status" and method == "GET":
+            json_response(route, {"running": False, "installed": False})
+        elif path == "/api/proxy/stats":
+            json_response(route, {"total_requests": 0, "success_count": 0, "error_count": 0})
+        elif path == "/api/logs":
+            json_response(route, [])
+        elif path in ("/api/logs/count", "/api/logs/disk-size"):
+            json_response(route, 0)
         elif path == "/api/proxy/pool/config":
             json_response(route, config["proxy"]["proxy_pool"])
         else:
@@ -215,15 +256,15 @@ def run(dist_root: Path, evidence_path: Path) -> int:
     def handle_route(route: Route) -> None:
         parsed = urlparse(route.request.url)
         path = unquote(parsed.path)
-        if path.startswith("/api/"):
-            api_fixture(route, path)
-            return
-
-        if parsed.netloc != urlparse(BASE_URL).netloc:
+        origin = urlparse(BASE_URL)
+        if (parsed.scheme, parsed.netloc) != (origin.scheme, origin.netloc):
             blocked_other_paths.append(f"{route.request.method} {path}")
             route.abort()
             return
 
+        if path.startswith("/api/"):
+            api_fixture(route, path)
+            return
         if route.request.method != "GET":
             blocked_other_paths.append(f"{route.request.method} {path}")
             route.abort()
@@ -248,12 +289,19 @@ def run(dist_root: Path, evidence_path: Path) -> int:
         assertions.append(label)
 
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(channel="chrome", headless=True)
+        browser = playwright.chromium.launch(channel="chrome", headless=True, args=["--disable-background-networking"])
         context = browser.new_context(
             service_workers="block", viewport={"width": 1440, "height": 960}
         )
+
+        def block_socket(socket) -> None:
+            blocked_other_paths.append("WebSocket")
+            socket.close()
+
+        context.route("**/*", handle_route)
+        context.route_web_socket("**/*", block_socket)
         page = context.new_page()
-        page.route("**/*", handle_route)
+        page.set_default_timeout(10000)
         page.on("console", lambda message: console_errors.append(message.text) if message.type == "error" else None)
         page.on("pageerror", lambda error: page_errors.append(str(error)))
 
@@ -267,6 +315,12 @@ def run(dist_root: Path, evidence_path: Path) -> int:
             page.get_by_role("link", name="帳號管理", exact=True).click()
             page.wait_for_url("**/accounts")
             assert_visible(page, 'text="帳號管理"', "route change to accounts")
+            page.locator('button[title="詳情"]:visible').first.click()
+            budget = page.get_by_text("Thinking Budget: 4096", exact=True).filter(visible=True).first
+            budget.wait_for(state="visible")
+            assertions.append("account details show the Thinking Budget fallback")
+            page.locator("button:has(svg.lucide-x):visible").last.click()
+            budget.wait_for(state="hidden")
 
             page.get_by_role("link", name="設定", exact=True).click()
             page.wait_for_url("**/settings")
@@ -284,12 +338,46 @@ def run(dist_root: Path, evidence_path: Path) -> int:
                 "document.documentElement.getAttribute('data-theme') === 'dark'"
             )
             assertions.append("theme switch to dark")
+            page.locator('button[title="Switch to Light Mode"]').click()
+            page.wait_for_function("document.documentElement.getAttribute('data-theme') === 'light'")
+            assertions.append("restore light theme")
+            page.locator('button[title="Language"]').click()
+            page.get_by_role("button", name="JA 日本語", exact=True).click()
+            page.locator('button[title="言語"]').wait_for(state="visible")
+            assertions.append("language switch to Japanese")
+            page.locator('button[title="言語"]').click()
+            page.get_by_role("button", name="TW 繁體中文", exact=True).click()
+            page.locator('button[title="語言"]').wait_for(state="visible")
+            assertions.append("language switch to Traditional Chinese")
+            page.get_by_role("button", name="關於", exact=True).click()
+            assert_visible(page, 'a[href="https://github.com/SanHsien/Antigravity-Manager"] svg', "GitHub icon is visible")
+            page.locator('a[href="/api-proxy"]').first.click()
+            page.wait_for_url("**/api-proxy")
+            page.locator("main").get_by_role("button").first.wait_for(state="visible")
+            assertions.append("proxy page rendered")
+            with page.expect_response(lambda r: urlparse(r.url).path == "/api/logs") as logs:
+                page.locator('a[href="/monitor"]').first.click()
+            if not logs.value.ok:
+                raise AssertionError("synthetic monitor logs failed to load")
+            page.wait_for_url("**/monitor")
+            page.locator("main").get_by_role("button").first.wait_for(state="visible")
+            assertions.append("monitor page rendered")
+        except Exception as exc:
+            page_errors.append(str(exc).splitlines()[0][:200])
         finally:
             context.close()
             browser.close()
 
+    expected_updates = [
+        ("en", "light"), ("en", "dark"), ("en", "light"),
+        ("ja", "light"), ("zh-TW", "light"),
+    ]
+    # A clean profile can persist initial defaults before the first user action.
+    updates = [(row["language"], row["theme"]) for row in saved_configs]
+    if updates not in (expected_updates, [("zh-TW", "light"), *expected_updates]):
+        page_errors.append("unexpected language or theme writes")
     evidence = {
-        "status": "passed" if not (blocked_api_paths or page_errors or console_errors) else "failed",
+        "status": "passed" if not (blocked_api_paths or blocked_other_paths or page_errors or console_errors) else "failed",
         "bundle": str(dist_root),
         "api_paths": sorted(set(api_paths)),
         "saved_config_updates": saved_configs,
@@ -304,6 +392,8 @@ def run(dist_root: Path, evidence_path: Path) -> int:
 
     if blocked_api_paths:
         raise AssertionError(f"unhandled API fixture paths: {blocked_api_paths}")
+    if blocked_other_paths:
+        raise AssertionError(f"unhandled resource paths: {blocked_other_paths}")
     if page_errors:
         raise AssertionError(f"page errors: {page_errors}")
     if console_errors:
@@ -314,9 +404,8 @@ def run(dist_root: Path, evidence_path: Path) -> int:
 
 
 def main() -> int:
-    temp_root = Path(os.environ.get("TEMP") or os.environ.get("TMP") or ".")
-    default_bundle = temp_root / "fleet48-agm-ui-6-1229" / "dist"
-    default_evidence = temp_root / "fleet48-agm-ui-6-1229" / "offline-ui-evidence.json"
+    default_bundle = ROOT / "dist"
+    default_evidence = Path(tempfile.gettempdir()) / "antigravity-manager-offline-ui.json"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", type=Path, default=default_bundle)
     parser.add_argument("--evidence", type=Path, default=default_evidence)
