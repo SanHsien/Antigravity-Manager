@@ -2001,24 +2001,9 @@ axum 抽取出的那一份 `Value`（上例 175.6 MB）不在這次修改範圍�
 
 Windows 離線驗證使用 Visual Studio 隨附 CMake、NASM 和暫存 libclang。`cargo clippy --offline --locked --all-targets --all-features` 通過，仍有既有警告。`cargo test --offline --locked --lib` 分批執行配額、首包、折疊與熔斷 8 項和帳號狀態 8 項，均通過。移除未使用的方法後再編譯並跑首包測試通過。`tools/dev_check.ps1` 通過，含前端建置與 7 項視窗復原回歸。完整 lib 由 Windows CI 執行。未使用真實帳號、付費服務或實機切號。
 
-### 46. 2026-12-30 item 6.2 離線 headless 驗收（complete; commit: 本次提交）
+### 46. 2026-12-30 Windows 前端離線驗收
 
-基準為 worktree HEAD `dea1a93d79f6d6ef7666458a97b8ac7b77523d05`，隔離 worktree 為 `D:\AgentData\worktrees\Antigravity-Manager\fleet48-6-1229`，分支 `codex/fleet48-6-1229`。沿用已由前置工作以鎖檔 `npm ci --ignore-scripts --no-audit --no-fund --prefer-offline`（548 packages）及 `npm run build` 產出的 `%TEMP%\fleet48-agm-ui-6-1229\dist`；本輪沒有重裝依賴或重建 bundle。
-
-新增可重跑測試 `tools/check_frontend_offline_ui.py`。它以 Python Playwright `1.65.2`、Chrome `159.0.8154.113`、`headless=True`、每次 fresh context、`service_workers="block"`，把所有請求攔截在瀏覽器內：只供應 dist 靜態檔與完整 synthetic API fixture，其他請求全部 abort；沒有啟動 localhost 服務。fixture 包含實際 `AppConfig` 的 nested arrays／objects，避免前次不完整 config 造成 `i.filter is not a function`。
-
-實際命令（exit code `0`）：
-
-```powershell
-python tools\check_frontend_offline_ui.py --dist (Join-Path $env:TEMP 'fleet48-agm-ui-6-1229\dist') --evidence (Join-Path $env:TEMP 'fleet48-agm-ui-6-1229\offline-ui-evidence.json')
-```
-
-驗收結果：
-
-- 登入畫面以假的 fixture key 通過，Dashboard 顯示；route change 成功到 `/accounts`、`/settings`。
-- 語言由 zh-TW 切到 English，主題由 light 切到 dark；兩次 `POST /api/config` 分別記錄 `language=en/theme=light`、`language=en/theme=dark`。
-- `blocked_api_paths=[]`、`blocked_other_paths=[]`、`console_errors=[]`、`page_errors=[]`。
-- 證據：`C:\Users\SanHsien\AppData\Local\Temp\fleet48-agm-ui-6-1229\offline-ui-evidence.json`。
-- 依專案硬閘門執行 `powershell -NoProfile -File tools\dev_check.ps1`，exit code `1`；第一關 `test:security-dependencies` 因 worktree 刻意沒有 `node_modules` 而找不到 `katex`。本輪遵守不重裝依賴，沿用前置已成功建置的 TEMP dist；因此不宣稱 repo 的完整 dev check 通過。
-
-限制仍在：這是 production bundle 的離線 headless UI 回歸，不替代 Windows WebView2／托盤首幀、真實帳號切換、舊資料庫讀取或行程關閉的維護者實機驗收；未使用真實帳號、Cookie、設定、Tauri、19527 本機帳號服務、8045 proxy、外連、截圖或付費 API。
+- `dea1a93d` 初驗確認前端能建置。`fd5d8535` 新增離線操作測試，`4690c1a57e` 加入五頁、帳號詳情、設定寫入和網路隔離檢查。第一次開發檢查缺少本機依賴；用鎖檔補齊後 `pwsh -NoProfile -File tools/dev_check.ps1 -Quick` 通過。
+- 以正式建置的 `dist` 在無頭 Chrome 執行 `python tools/check_frontend_offline_ui.py`，12 項斷言通過。涵蓋儀表板、帳號、設定、代理與監控頁；合成帳號詳情能顯示 `Thinking Budget: 4096`（見 §37）。中、英、日切換、深淺主題、設定寫入順序和 GitHub 圖示均符合預期。
+- 只讀取打包的靜態資源，所有模擬資料皆在獨立瀏覽器環境中提供。未處理的請求、頁面及主控台錯誤均為 0。反例以測試網頁發出跨來源請求、未知 API 與帳號刪除請求，三者全部遭阻擋且腳本回傳 1。
+- 尚須另驗原生 WebView2 的畫面與托盤首幀，以及既有資料庫的相容性。未使用真實帳號、資料庫或代理服務。

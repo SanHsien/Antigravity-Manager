@@ -360,6 +360,19 @@ This project has referenced or learned from the ideas or code of the following e
   <p>This project is forked from <a href="https://github.com/lbjlaq/Antigravity-Manager">lbjlaq/Antigravity-Manager</a>, licensed under CC BY-NC-SA 4.0.</p>
 </div>
 
+## Offline frontend check
+
+On Windows, run these commands from the project root with Google Chrome, Node.js and Python 3.10 or later installed. Installing dependencies may require network access. The browser test uses the local build and synthetic accounts across five views. It starts no live services.
+
+```powershell
+npm ci --ignore-scripts
+npm run build
+python -m pip install "playwright>=1.51"
+python tools/check_frontend_offline_ui.py
+```
+
+Success prints `passed` and exits with code 0. The report defaults to `%TEMP%\antigravity-manager-offline-ui.json`. Use `--dist <directory>` to select a build and `--evidence <file>` for a different report. Rebuild if `index.html` is missing and check your Chrome installation if launch fails. Unexpected requests, page errors or incorrect configuration writes fail the check. WebView2, the tray and existing databases need separate testing.
+
 ## Multi-agent pipeline
 
 This repo is part of the [agent-relay](https://github.com/SanHsien/agent-relay) multi-agent dispatch and verification pipeline (role: Antigravity account switching). Integration with agent-relay is planned (Phase 2). The protocol spec and the index of all related repos live in agent-relay.

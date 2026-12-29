@@ -358,6 +358,19 @@ response = client.chat.completions.create(
   <p>本專案 fork 自 <a href="https://github.com/lbjlaq/Antigravity-Manager">lbjlaq/Antigravity-Manager</a>，依 CC BY-NC-SA 4.0 授權。</p>
 </div>
 
+## 前端離線驗收
+
+Windows 開發者可用已安裝的 Google Chrome、Node.js 和 Python 3.10 以上版本測試五個主要頁面。請從專案根目錄執行。安裝依賴可能需要連網，建置完成後的驗收使用本機靜態檔與合成帳號，不啟動真實服務。
+
+```powershell
+npm ci --ignore-scripts
+npm run build
+python -m pip install "playwright>=1.51"
+python tools/check_frontend_offline_ui.py
+```
+
+成功時輸出 `passed` 並回傳 0。結果預設寫入 `%TEMP%\antigravity-manager-offline-ui.json`。可用 `--dist <目錄>` 指定建置目錄，用 `--evidence <檔案>` 另存報告。找不到 `index.html` 時請先建置，找不到 Chrome 時請確認桌面版已安裝。未預期的請求、頁面錯誤或設定寫入順序不同都會讓檢查失敗。WebView2、托盤與現有資料庫仍需另驗。
+
 ## 多 Agent 流水線
 
 本 repo 是 [agent-relay](https://github.com/SanHsien/agent-relay) 多 Agent 派工與驗收流水線的一環（角色：Antigravity 帳號切換）。與 agent-relay 的整合規劃中（Phase 2）。協定規格與所有相關 repo 的總目錄見 agent-relay。
