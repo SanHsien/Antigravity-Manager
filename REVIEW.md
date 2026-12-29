@@ -2000,3 +2000,18 @@ axum 抽取出的那一份 `Value`（上例 175.6 MB）不在這次修改範圍�
 | #3765、#3773、#3774、#3767、`aeb64597` | 尚無 Windows 快取瓶頸、上傳或生圖逾時樣本。保留 SQLite 快取、請求層時限與空圖處理，依實測再決定是否引入上游特例。 |
 
 Windows 離線驗證使用 Visual Studio 隨附 CMake、NASM 和暫存 libclang。`cargo clippy --offline --locked --all-targets --all-features` 通過，仍有既有警告。`cargo test --offline --locked --lib` 分批執行配額、首包、折疊與熔斷 8 項和帳號狀態 8 項，均通過。移除未使用的方法後再編譯並跑首包測試通過。`tools/dev_check.ps1` 通過，含前端建置與 7 項視窗復原回歸。完整 lib 由 Windows CI 執行。未使用真實帳號、付費服務或實機切號。
+
+### 46. 2026-12-29 item 6.2 離線 headless 驗收（partial）
+
+基準為 `origin/main`／`7b693b1ba6ab8d99d5748145d9622f7aac549215`，隔離 worktree 為 `D:\AgentData\worktrees\Antigravity-Manager\fleet48-6-1229`，分支 `codex/fleet48-6-1229`。本輪只讀取並記錄前端行為，沒有改產品程式、帳號資料、設定檔、Tauri、19527 本機帳號服務或 8045 proxy。
+
+已取得的證據：
+
+- `git fetch --no-tags origin main` 成功；主 repo 原始 `main` 乾淨，worktree HEAD 與 `origin/main` 均為 `7b693b1ba6`。
+- 系統已有 Python Playwright `1.65.2` 與 Chrome `159.0.8154.113`；worktree 沒有 `node_modules`，未安裝依賴。
+- 以 task worktree 為 source root、TEMP 為 Vite cache，啟動 localhost 前端並以人工合成 fixture／fresh TEMP profile 嘗試 headless。HTML 可回 `200`，但沒有取得可接受的 UI 回歸結果：借用同一 HEAD 的既有 `node_modules` 時，PostCSS／套件解析先失敗，後續瀏覽器載入又出現 `react` named export `useOptimistic` 無法從未預打包 CommonJS 入口提供。
+- 嘗試紀錄：`C:\Users\SanHsien\AppData\Local\Temp\fleet48-6-headless-20261229-232627.log`、`...-232928.log`、`...-233244.log`、`...-233358.log`；均為非成功證據。最後一筆 headless exit code 為 `1`。
+
+本輪因此只能驗證「驗收輸入與安全邊界已可設計為 synthetic/local」，不能宣稱已驗證 route change、語言切換或 theme toggle。臨時 test script 已移除，沒有留下未驗證測試。要完成 6.2，下一次需在 worktree 具備與 `package-lock.json` 一致的依賴後，以正常 `npm run dev`／既有 test runner 再跑一次 localhost headless；不得以外部 repo 的不完整 `node_modules` 代替。
+
+靜態檢查 6.3：沿用 `ROADMAP.md`、`docs/LOCAL_ACCOUNT_API.md` 與現有設定頁的預設關閉契約；本輪沒有啟動服務，也沒有做任何帳號或設定 API 呼叫。6.1 的 WebView2／托盤首幀、6.4 的 Windows Desktop 2.40+ 真實切號、6.7 的行程實際關閉仍必須由維護者在隔離 Windows 實機完成；本 headless 結果不替代它們。
