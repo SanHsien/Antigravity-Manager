@@ -2006,4 +2006,6 @@ Windows 離線驗證使用 Visual Studio 隨附 CMake、NASM 和暫存 libclang�
 - `dea1a93d` 初驗確認前端能建置。`fd5d8535` 新增離線操作測試，`4690c1a57e` 加入五頁、帳號詳情、設定寫入和網路隔離檢查。第一次開發檢查缺少本機依賴；用鎖檔補齊後 `pwsh -NoProfile -File tools/dev_check.ps1 -Quick` 通過。
 - 以正式建置的 `dist` 在無頭 Chrome 執行 `python tools/check_frontend_offline_ui.py`，12 項斷言通過。涵蓋儀表板、帳號、設定、代理與監控頁；合成帳號詳情能顯示 `Thinking Budget: 4096`（見 §37）。中、英、日切換、深淺主題、設定寫入順序和 GitHub 圖示均符合預期。
 - 只讀取打包的靜態資源，所有模擬資料皆在獨立瀏覽器環境中提供。未處理的請求、頁面及主控台錯誤均為 0。反例以測試網頁發出跨來源請求、未知 API 與帳號刪除請求，三者全部遭阻擋且腳本回傳 1。
-- 尚須另驗原生 WebView2 的畫面與托盤首幀，以及既有資料庫的相容性。未使用真實帳號、資料庫或代理服務。
+- `2a051bc5fb` 以兩份合成的舊格式 SQLite 檔驗證 SQLite 相容性。原始八欄 `request_logs` 的兩筆日誌在兩次啟動後仍可查明細，各有一筆成功及失敗。用量原始表和每小時統計表補上快取欄位後，舊資料的快取量為 0，總量保持 18。追加一筆後，依模型與依小時查詢的總計同為 27，快取量均為 2。
+- Windows 在 `src-tauri` 執行 `cargo test --locked --lib legacy_database_keeps_ -- --test-threads=1`，2 項通過。另通過 `cargo fmt -- --check` 與 `cargo clippy --locked --all-targets --all-features`。測試沿用 `TestDataDir`，以單執行緒隔離資料目錄。
+- 原生 WebView2 的版面及托盤首幀仍待實機確認。沒有開啟使用者的資料庫或連接帳號服務，合成檔只涵蓋上述兩種已知格式。

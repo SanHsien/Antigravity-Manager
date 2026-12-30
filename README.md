@@ -371,6 +371,8 @@ python tools/check_frontend_offline_ui.py
 
 成功時輸出 `passed` 並回傳 0。結果預設寫入 `%TEMP%\antigravity-manager-offline-ui.json`。可用 `--dist <目錄>` 指定建置目錄，用 `--evidence <檔案>` 另存報告。找不到 `index.html` 時請先建置，找不到 Chrome 時請確認桌面版已安裝。未預期的請求、頁面錯誤或設定寫入順序不同都會讓檢查失敗。WebView2、托盤與現有資料庫仍需另驗。
 
+可在 `src-tauri` 目錄另跑 `cargo test --locked --lib legacy_database_keeps_ -- --test-threads=1`，驗證舊格式日誌和統計在重複升級後仍能讀寫。測試自建暫存資料庫，不需要提供個人檔案。
+
 ## 多 Agent 流水線
 
 本 repo 是 [agent-relay](https://github.com/SanHsien/agent-relay) 多 Agent 派工與驗收流水線的一環（角色：Antigravity 帳號切換）。與 agent-relay 的整合規劃中（Phase 2）。協定規格與所有相關 repo 的總目錄見 agent-relay。

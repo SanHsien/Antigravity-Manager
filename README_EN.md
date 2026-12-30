@@ -373,6 +373,8 @@ python tools/check_frontend_offline_ui.py
 
 Success prints `passed` and exits with code 0. The report defaults to `%TEMP%\antigravity-manager-offline-ui.json`. Use `--dist <directory>` to select a build and `--evidence <file>` for a different report. Rebuild if `index.html` is missing and check your Chrome installation if launch fails. Unexpected requests, page errors or incorrect configuration writes fail the check. WebView2, the tray and existing databases need separate testing.
 
+In `src-tauri`, run `cargo test --locked --lib legacy_database_keeps_ -- --test-threads=1` to check that older log and usage schemas remain readable and writable after repeated initialization. The tests create temporary databases and need no personal files.
+
 ## Multi-agent pipeline
 
 This repo is part of the [agent-relay](https://github.com/SanHsien/agent-relay) multi-agent dispatch and verification pipeline (role: Antigravity account switching). Integration with agent-relay is planned (Phase 2). The protocol spec and the index of all related repos live in agent-relay.
