@@ -369,7 +369,7 @@ python -m pip install "playwright>=1.51"
 python tools/check_frontend_offline_ui.py
 ```
 
-成功時輸出 `passed` 並回傳 0。結果預設寫入 `%TEMP%\antigravity-manager-offline-ui.json`。可用 `--dist <目錄>` 指定建置目錄，用 `--evidence <檔案>` 另存報告。找不到 `index.html` 時請先建置，找不到 Chrome 時請確認桌面版已安裝。未預期的請求、頁面錯誤或設定寫入順序不同都會讓檢查失敗。WebView2、托盤與現有資料庫仍需另驗。
+成功時輸出 `passed` 並回傳 0。結果預設寫入 `%TEMP%\antigravity-manager-offline-ui.json`。可用 `--dist <目錄>` 指定建置目錄，用 `--evidence <檔案>` 另存報告。找不到 `index.html` 時請先建置，找不到 Chrome 時請確認桌面版已安裝。未預期的請求、頁面錯誤或設定寫入順序不同都會讓檢查失敗。這個指令只測 Chrome。Windows WebView2 的獨立量測見[覆核紀錄](REVIEW.md) §47。完整程式的視覺呈現、托盤與現有資料庫仍需另驗。
 
 可在 `src-tauri` 目錄另跑 `cargo test --locked --lib legacy_database_keeps_ -- --test-threads=1`，驗證舊格式日誌和統計在重複升級後仍能讀寫。測試自建暫存資料庫，不需要提供個人檔案。
 
