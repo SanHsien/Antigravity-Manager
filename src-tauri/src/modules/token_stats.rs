@@ -813,9 +813,64 @@ mod tests {
     }
 
     #[test]
-    fn test_record_and_query() {
-        // This would need a test database setup
-        // For now, just verify the module compiles
-        assert!(true);
+    fn legacy_database_keeps_totals_and_accepts_new_usage_after_two_starts() {
+        use crate::proxy::monitor::prompt_log_tests::TestDataDir;
+
+        let _dir = TestDataDir::new();
+        let path = get_db_path().unwrap();
+        assert!(!path.exists());
+        // Both tables predate the cached-token columns.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE token_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER NOT NULL,
+                account_email TEXT NOT NULL, model TEXT NOT NULL, input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL
+            );
+            CREATE TABLE token_stats_hourly (
+                hour_bucket TEXT NOT NULL, account_email TEXT NOT NULL,
+                total_input_tokens INTEGER NOT NULL, total_output_tokens INTEGER NOT NULL,
+                total_tokens INTEGER NOT NULL, request_count INTEGER NOT NULL,
+                PRIMARY KEY (hour_bucket, account_email)
+            );",
+        )
+        .unwrap();
+        let now = chrono::Local::now();
+        let account = "fixture@example.invalid";
+        conn.execute(
+            "INSERT INTO token_usage VALUES (1, ?1, ?2, 'fixture', 11, 7, 18)",
+            params![now.timestamp(), account],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO token_stats_hourly VALUES (?1, ?2, 11, 7, 18, 1)",
+            params![now.format("%Y-%m-%d %H:00").to_string(), account],
+        )
+        .unwrap();
+        drop(conn);
+
+        for _ in 0..2 {
+            init_db().unwrap();
+            let summary = get_summary_stats(24).unwrap();
+            assert_eq!(summary.total_tokens, 18);
+            assert_eq!(summary.total_cached_tokens, 0);
+            assert_eq!(summary.total_requests, 1);
+            let models = get_model_stats(24).unwrap();
+            assert_eq!(models.len(), 1);
+            assert_eq!(models[0].model, "fixture");
+            assert_eq!(models[0].total_tokens, 18);
+            assert_eq!(models[0].total_cached_tokens, 0);
+        }
+
+        record_usage(account, "fixture", 5, 4, 2).unwrap();
+        let summary = get_summary_stats(24).unwrap();
+        assert_eq!(summary.total_tokens, 27);
+        assert_eq!(summary.total_cached_tokens, 2);
+        assert_eq!(summary.total_requests, 2);
+        assert_eq!(summary.unique_accounts, 1);
+        let models = get_model_stats(24).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].total_tokens, 27);
+        assert_eq!(models[0].total_cached_tokens, 2);
     }
 }

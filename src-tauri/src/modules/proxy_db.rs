@@ -2125,6 +2125,42 @@ mod retention_tests {
     use rusqlite::Connection;
 
     #[test]
+    fn legacy_database_keeps_request_details_after_two_starts() {
+        use crate::proxy::monitor::prompt_log_tests::TestDataDir;
+
+        let _dir = TestDataDir::new();
+        let path = get_proxy_db_path().unwrap();
+        assert!(!path.exists());
+        // Seed the original eight-column table before optional request fields existed.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE request_logs (
+                id TEXT PRIMARY KEY, timestamp INTEGER, method TEXT, url TEXT,
+                status INTEGER, duration INTEGER, model TEXT, error TEXT
+            );
+            INSERT INTO request_logs VALUES
+                ('legacy-ok', 1700000000000, 'POST', '/fixture', 200, 42, 'fixture', NULL),
+                ('legacy-error', 1700000001000, 'POST', '/fixture', 503, 7, 'fixture', 'offline');",
+        )
+        .unwrap();
+        drop(conn);
+
+        for _ in 0..2 {
+            init_db().unwrap();
+            let log = get_log_detail("legacy-ok").unwrap();
+            assert_eq!(log.url, "/fixture");
+            assert_eq!(log.status, 200);
+            assert_eq!(log.request_body, None);
+            assert_eq!(log.cached_tokens, None);
+            assert_eq!(get_log_detail("legacy-error").unwrap().status, 503);
+            let stats = get_stats().unwrap();
+            assert_eq!(stats.total_requests, 2);
+            assert_eq!(stats.success_count, 1);
+            assert_eq!(stats.error_count, 1);
+        }
+    }
+
+    #[test]
     fn idle_retention_does_not_rebuild_packed_legacy_logs() {
         let dir = tempfile::tempdir().unwrap();
         let conn = Connection::open(dir.path().join("logs.db")).unwrap();
