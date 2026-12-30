@@ -1696,6 +1696,178 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    mod windows_process_selector_tests {
+        use super::*;
+        use std::fs;
+        use std::path::{Path, PathBuf};
+        use std::process::{Child, Command, Stdio};
+        use std::time::Instant;
+        use sysinfo::{Pid, ProcessesToUpdate, System};
+
+        const TEST_FILTER: &str = "windows_process_snapshot_classifies_owned_descendants";
+        const ROOTS: [&str; 3] = ["antigravity", "antigravity-ide", "unrelated-peer"];
+
+        // Launch only copies of this test executable. The private directory for each
+        // root holds its own language server, readiness marker and stop signal.
+        fn launch(exe: &Path) -> Child {
+            Command::new(exe)
+                .args([TEST_FILTER, "--nocapture"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x08000000) // CREATE_NO_WINDOW
+                .spawn()
+                .expect("start test process")
+        }
+
+        fn wait_for_stop(dir: &Path) {
+            let stop = dir.join("stop");
+            let deadline = Instant::now() + Duration::from_secs(40);
+            while !stop.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        // Only the direct Child handle can be used for cleanup. A PID read from
+        // a marker may already have been reused and is never a termination target.
+        struct OwnedChild {
+            child: Child,
+            dir: PathBuf,
+        }
+
+        impl OwnedChild {
+            fn finish(&mut self) -> bool {
+                let _ = fs::write(self.dir.join("stop"), b"stop");
+                let deadline = Instant::now() + Duration::from_secs(4);
+                loop {
+                    match self.child.try_wait() {
+                        Ok(Some(status)) => return status.success(),
+                        Ok(None) if Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(20))
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+        }
+
+        impl Drop for OwnedChild {
+            fn drop(&mut self) {
+                if !self.finish() && matches!(self.child.try_wait(), Ok(None)) {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                }
+            }
+        }
+
+        fn start_tree(source: &Path, dir: PathBuf, name: &str) -> OwnedChild {
+            fs::create_dir(&dir).unwrap();
+            let exe = dir.join(format!("{name}.exe"));
+            let manifest = source.with_extension("exe.manifest");
+            for target in [&exe, &dir.join("language_server.exe")] {
+                if fs::hard_link(source, target).is_err() {
+                    fs::copy(source, target).unwrap();
+                }
+                // Tauri's Windows test binary may rely on a sidecar manifest for
+                // Common Controls v6. Without it the loader exits with 0xc0000139.
+                if manifest.is_file() {
+                    fs::copy(&manifest, target.with_extension("exe.manifest")).unwrap();
+                }
+            }
+            OwnedChild {
+                child: launch(&exe),
+                dir,
+            }
+        }
+
+        fn server_pid(tree: &mut OwnedChild) -> u32 {
+            let ready = tree.dir.join("ready");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(pid) = fs::read_to_string(&ready)
+                    .ok()
+                    .and_then(|text| text.parse().ok())
+                {
+                    return pid;
+                }
+                if let Some(status) = tree.child.try_wait().unwrap() {
+                    panic!("fixture exited before reporting its server PID ({status})");
+                }
+                assert!(Instant::now() < deadline, "fixture did not report a server");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        #[test]
+        fn windows_process_snapshot_classifies_owned_descendants() {
+            let exe = std::env::current_exe().unwrap();
+            let dir = exe.parent().unwrap();
+            let name = exe.file_stem().unwrap().to_str().unwrap();
+            if name == "language_server" {
+                wait_for_stop(dir);
+                return;
+            }
+            if ROOTS.contains(&name) {
+                let mut server = OwnedChild {
+                    child: launch(&dir.join("language_server.exe")),
+                    dir: dir.to_owned(),
+                };
+                fs::write(dir.join("ready"), server.child.id().to_string()).unwrap();
+                wait_for_stop(dir);
+                assert!(server.finish(), "server must exit normally");
+                return;
+            }
+
+            let _lock = crate::modules::account::SHARED_TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _config = crate::proxy::monitor::prompt_log_tests::TestDataDir::new();
+            let data_dir = PathBuf::from(std::env::var_os("ABV_DATA_DIR").unwrap());
+            assert!(data_dir.starts_with(std::env::temp_dir()));
+            assert!(!data_dir.join("gui_config.json").exists());
+
+            let tmp = tempfile::tempdir().unwrap();
+            let mut trees = ROOTS.map(|name| start_tree(&exe, tmp.path().join(name), name));
+            let roots = trees.each_ref().map(|tree| tree.child.id());
+            let servers = trees.each_mut().map(server_pid);
+            let ids: Vec<_> = roots
+                .into_iter()
+                .chain(servers)
+                .map(Pid::from_u32)
+                .collect();
+            let mut system = System::new().unwrap();
+            system.refresh_processes(ProcessesToUpdate::Some(&ids), true);
+            assert_eq!(system.processes().len(), ids.len());
+            for ((root, server), name) in roots.into_iter().zip(servers).zip(ROOTS) {
+                let process = system.process(Pid::from_u32(root)).unwrap();
+                assert_eq!(process.exe().unwrap().file_stem().unwrap(), name);
+                let child = system.process(Pid::from_u32(server)).unwrap();
+                assert_eq!(child.parent(), Some(Pid::from_u32(root)));
+                assert_eq!(child.exe().unwrap().file_stem().unwrap(), "language_server");
+            }
+
+            // Exact equality excludes both the other edition and the unrelated tree.
+            for (index, target) in [None, Some("ide")].into_iter().enumerate() {
+                assert_eq!(
+                    antigravity_pids_from_snapshot(&system, target),
+                    vec![roots[index]]
+                );
+                assert_eq!(
+                    language_server_subprocess_pids(&system, target),
+                    vec![servers[index]]
+                );
+            }
+            assert!(data_dir.join("gui_config.json").exists());
+            drop(system);
+            for tree in &mut trees {
+                assert!(tree.finish(), "root and its server must exit normally");
+            }
+            drop(trees);
+            tmp.close().expect("remove every executable and marker");
+        }
+    }
+
     #[test]
     fn kill_targets_exclude_roots_ancestors_and_unrelated_processes() {
         let parents = [
