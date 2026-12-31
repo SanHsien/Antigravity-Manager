@@ -2,6 +2,12 @@ name: CI
 
 on:
   workflow_dispatch:
+    inputs:
+      run_windows_lightweight:
+        description: "Run the Windows-only real Tauri/WebView2 lightweight fallback test"
+        required: false
+        default: false
+        type: boolean
   push:
     branches: [main, master, beta]
     # 只改維護紀錄的推送不跑；PR 不過濾，因為有必過檢查。
@@ -183,6 +189,41 @@ jobs:
         run: |
           cd src-tauri
           cargo test --test custom_db_import_path
+
+      - name: Test Windows lightweight fallback with real Tauri/WebView2
+        if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'SanHsien/Antigravity-Manager' && github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' && inputs.run_windows_lightweight == true }}
+        timeout-minutes: 7
+        shell: pwsh
+        env:
+          WEBVIEW2_USER_DATA_FOLDER: ${{ runner.temp }}\lightweight-webview-profile
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path $env:WEBVIEW2_USER_DATA_FOLDER | Out-Null
+          Push-Location src-tauri
+          $testExit = 0
+          try {
+            $expectedTest = 'destroyed_main_window_is_rebuilt_and_backend_fallback_shows_it: test'
+            $listed = @(cargo test --locked --test windows_lightweight -- --ignored --list 2>&1)
+            if ($LASTEXITCODE -ne 0) {
+              $listed | Write-Host
+              throw "Could not list the ignored Windows lightweight test."
+            }
+            $testNames = @(
+              $listed |
+                ForEach-Object { $_.ToString().Trim() } |
+                Where-Object { $_ -match '^.+: test$' }
+            )
+            if ($testNames.Count -ne 1 -or $testNames[0] -ne $expectedTest) {
+              $listed | Write-Host
+              throw "Expected exactly one ignored Windows lightweight test, got $($testNames -join ', ')."
+            }
+
+            cargo test --locked --test windows_lightweight -- --ignored --exact destroyed_main_window_is_rebuilt_and_backend_fallback_shows_it --test-threads=1 --nocapture
+            $testExit = $LASTEXITCODE
+          } finally {
+            Pop-Location
+          }
+          exit $testExit
 
 
   # Tauri 构建测试（不打包）

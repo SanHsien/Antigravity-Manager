@@ -1,5 +1,13 @@
 # 證據式覆核報告 (Review)
 
+## 2026-12-31 P11 輕量模式的 WebView2 重建測試
+
+`src-tauri/tests/windows_lightweight.rs` 直接載入正式的 `src/modules/lightweight.rs`。以獨立的應用識別碼和空白 HTML 建立隱藏視窗，不執行產品啟動程序，不讀取帳號或代理設定。測試要求初始網址已載入本地頁面，關閉最後一扇視窗後保留事件迴圈，再等到原視窗確實銷毀才重建。
+
+重建後前端不呼叫 `show`。測試檢查前 2.5 秒仍隱藏，並要求後端在 7 秒內顯示視窗、解除最小化。計時從重建返回開始，不把建立 WebView2 的時間算入後端的 3 秒延遲。
+
+在 `SanHsien/Antigravity-Manager` 的 `main` 上手動執行 CI，勾選 `run_windows_lightweight`。測試預設略過，僅在 GitHub 提供的 Windows 主機上選用獨立的 WebView2 資料夾。先列出測試，確認唯一名稱符合預期，執行後還要核對通過數、隱藏與顯示時間。這項測試不涵蓋實體托盤操作、首幀畫質及焦點。
+
 ## 2026-12-22 帳號探測與誤鎖恢復（修復 d1138dbf）
 
 比對 upstream/main `0d7ccaf6`，選移 `03c83b10`、`82a5507e` 的四種判定、冷卻與寫回保護，`caee1cc9` 的背景模型排序及 `1d8eba27` 的消費帳號標頭。取代 rc.4 寫死探測模型的做法。
